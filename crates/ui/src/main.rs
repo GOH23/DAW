@@ -2,6 +2,7 @@
 
 mod agents;
 mod flash;
+mod piano_roll;
 mod rack;
 mod sequencer;
 mod studio;
@@ -94,11 +95,24 @@ struct Prepared {
     clip: Clip,
 }
 
+/// Which editor occupies the lower panel of the studio window. The waveform,
+/// manual Play/Stop controls and the shared BPM/loop bar stay visible in both
+/// tabs; the R3 Channel Rack rows and the R4 Piano Roll swap below them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EditorTab {
+    #[default]
+    Rack,
+    PianoRoll,
+}
+
 #[derive(Default)]
 struct Sampler {
     engine: Option<AudioEngine>,
-    /// Channel Rack: project channels, their step rows and the local loop flag.
+    /// Channel Rack: project channels, pattern-backed steps, history and the
+    /// local loop flag.
     rack: ChannelRack,
+    /// Active lower editor tab (Channel Rack by default, Piano Roll on demand).
+    editor_tab: EditorTab,
     /// Cheap shared handle to the currently loaded WAV. The add-channel button
     /// clones it into a new row (the legacy engine clip and the waveform were
     /// built from the same buffer); cleared on reconnect together with the
@@ -257,6 +271,10 @@ impl Sampler {
     /// Play/Trigger never stops the rack loop; Stop and Esc send the engine's
     /// global `Stop` and only clear the rack's local flag after it is accepted.
     fn controls(&mut self, ui: &mut Ui, active: bool) {
+        // A Piano Roll drag preview owns Esc: the grid abandons the preview
+        // (`ChannelRack::cancel_drag`) and this global stop is gated off while a
+        // drag is active, so Esc never stops/retires the loop mid-gesture.
+        let dragging = self.rack.piano().drag().is_some();
         let Some(engine) = &mut self.engine else {
             return;
         };
@@ -277,7 +295,11 @@ impl Sampler {
                 });
                 input.consume_key(egui::Modifiers::NONE, Key::Space) && fresh
             });
-        let stop = !editing && ui.input(|input| input.key_pressed(Key::Escape));
+        let stop = escape_stops_manual(
+            editing,
+            dragging,
+            ui.input(|input| input.key_pressed(Key::Escape)),
+        );
         let mut advance = false;
         let mut halting = false;
         ui.horizontal(|ui| {
@@ -375,8 +397,149 @@ impl Sampler {
         self.error = result.err();
     }
 
-    /// FL-style Channel Rack panel: global BPM + loop start/stop, one row per
-    /// WAV channel with its own 16 step switches, insert and remove buttons.
+    /// Keyboard shortcuts for the pattern history and note deletion. They are
+    /// ignored while a text edit has focus (ABC import field or a DragValue in
+    /// text-entry mode), so typing never triggers undo/redo or deletes a note;
+    /// the manual Space/Esc handler uses the same `text_edit_focused` guard.
+    /// `Ctrl+Shift+Z` is consumed before `Ctrl+Z` because egui ignores extra
+    /// Shift for logical matching.
+    fn handle_shortcuts(&mut self, ui: &mut Ui) {
+        if ui.ctx().text_edit_focused() {
+            return;
+        }
+        let piano_tab = self.editor_tab == EditorTab::PianoRoll;
+        let (undo, redo, delete) = ui.input_mut(|input| {
+            let redo_shift_z =
+                input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z);
+            let redo_y = input.consume_key(egui::Modifiers::COMMAND, Key::Y);
+            let undo = input.consume_key(egui::Modifiers::COMMAND, Key::Z);
+            // Delete/Backspace remove the selected note only in the Piano Roll
+            // tab; elsewhere they keep their ordinary (no-op) behaviour.
+            let delete = piano_tab
+                && (input.consume_key(egui::Modifiers::NONE, Key::Delete)
+                    || input.consume_key(egui::Modifiers::NONE, Key::Backspace));
+            (undo, redo_shift_z || redo_y, delete)
+        });
+        if undo {
+            let result = self.rack.undo(&mut self.engine);
+            self.error = result.err();
+        }
+        if redo {
+            let result = self.rack.redo(&mut self.engine);
+            self.error = result.err();
+        }
+        if delete {
+            let result = self.rack.remove_selected_note(&mut self.engine);
+            self.error = result.err();
+        }
+    }
+
+    /// Shared bar above the editor tabs: Channel Rack / Piano Roll switch plus
+    /// the R3 global BPM field and loop start/stop. Keeping tempo and transport
+    /// here makes them accessible from both tabs while the tab below swaps the
+    /// Channel Rack rows for the Piano Roll grid.
+    fn editor_bar(&mut self, ui: &mut Ui) {
+        let active = self.rack.is_active();
+        let bpm = self.rack.bpm();
+        let selected_label = self.rack.selected_label();
+        let engine_ok = self.engine.as_ref().is_some_and(|engine| !engine.failed());
+        let tab = self.editor_tab;
+        let mut next_tab = tab;
+        let mut edited_bpm: Option<f64> = None;
+        let mut start_clicked = false;
+        let mut stop_clicked = false;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6., 6.);
+            if ui
+                .add(tab_button("Channel Rack", 122., tab == EditorTab::Rack))
+                .on_hover_text(
+                    "Стойка каналов: WAV-каналы, шаги 1/16, Insert, Piano Roll и + WAV в стойку",
+                )
+                .clicked()
+            {
+                next_tab = EditorTab::Rack;
+            }
+            let piano_available = selected_label.is_some();
+            let piano_label = selected_label
+                .as_deref()
+                .map_or_else(|| "Piano Roll".to_owned(), piano_tab_label);
+            let piano_hover = if piano_available {
+                "Piano Roll выбранного канала: сетка 1/16 × полутоны, перенос/длина/velocity, \
+                 отмена и повтор, импорт ABC в тот же Pattern"
+            } else {
+                "Добавьте WAV в стойку и нажмите «Piano Roll» в строке канала"
+            };
+            let piano_tab = ui
+                .add_enabled(
+                    piano_available,
+                    tab_button(&piano_label, 176., tab == EditorTab::PianoRoll),
+                )
+                .on_hover_text(piano_hover)
+                .on_disabled_hover_text(piano_hover);
+            if piano_tab.clicked() {
+                next_tab = EditorTab::PianoRoll;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if active {
+                    "Остановить цикл"
+                } else {
+                    "Запустить цикл"
+                };
+                let hover = if active {
+                    "Остановить перебор шагов; обычное прослушивание WAV продолжится"
+                } else if !engine_ok {
+                    "Подключите аудиовыход"
+                } else if self.rack.is_empty() {
+                    "Добавьте WAV в стойку: загрузите WAV или нажмите «+ WAV в стойку»"
+                } else {
+                    "Один такт 4/4 с шага 1: шаги и ноты Piano Roll запускают WAV-каналы"
+                };
+                let response = ui
+                    .add_enabled(engine_ok, panel_button(label, 132., !active))
+                    .on_hover_text(hover);
+                if response.clicked() {
+                    if active {
+                        stop_clicked = true;
+                    } else {
+                        start_clicked = true;
+                    }
+                }
+                ui.add_space(2.);
+                let mut value = bpm;
+                let drag = ui
+                    .add(
+                        egui::DragValue::new(&mut value)
+                            .speed(0.5)
+                            .range(sequencer::BPM_MIN..=sequencer::BPM_MAX)
+                            .max_decimals(1)
+                            .suffix(" BPM"),
+                    )
+                    .on_hover_text(
+                        "Темп 20–300 BPM; при запущенном цикле изменение пересобирает такт \
+                         из текущего Pattern (включая ноты Piano Roll и импорт ABC)",
+                    );
+                if drag.changed() {
+                    edited_bpm = Some(value);
+                }
+            });
+        });
+        self.editor_tab = next_tab;
+        if let Some(bpm) = edited_bpm {
+            self.set_bpm(bpm);
+        }
+        if start_clicked {
+            self.start_loop();
+        }
+        if stop_clicked {
+            self.stop_loop();
+        }
+    }
+
+    /// Channel Rack tab: one row per WAV channel with a Piano Roll selector,
+    /// insert assignment, remove button and 16 step switches derived from the
+    /// Pattern, plus the footer with channel/step status, `+ WAV в стойку` and
+    /// insert usage. Global BPM and loop start/stop live in the shared bar.
     /// All actions are collected as indices/ids and applied after drawing; the
     /// state methods live in `rack.rs` and are unit-tested with a fake transport.
     fn sequence_panel(&mut self, ui: &mut Ui, loop_position: Option<u64>, sample_rate: u32) {
@@ -388,18 +551,18 @@ impl Sampler {
         let can_edit_rack = engine_ok && !active;
         let at_max = self.rack.len() >= audio_engine::MAX_RACK_CHANNELS;
         let current = loop_position.map(|position| step_at(position, bpm, sample_rate));
-        // Height left for the scrollable rows after the frame chrome, the
-        // footer and the key hint. Five rows fit at 1110x720; extra rows scroll,
-        // and the minimum 990x620 window keeps a smaller scrollable area.
-        let rack_scroll = (ui.available_height() - 132.0).clamp(72.0, 240.0);
+        let selected = self.rack.selected_channel();
+        // Height for the scrollable rows inside the panel: the footer button
+        // row and the global hint below the panel are reserved. ~4 rows fit at
+        // the 990x620 minimum window; every extra row scrolls; tall windows
+        // clamp the list at 220 px.
+        let rack_scroll = (ui.available_height() - 88.0).clamp(56.0, 220.0);
 
         let mut toggled: Option<(ChannelId, usize)> = None;
         let mut assign_clicked: Option<ChannelId> = None;
         let mut remove_clicked: Option<ChannelId> = None;
+        let mut open_piano: Option<ChannelId> = None;
         let mut add_clicked = false;
-        let mut edited_bpm: Option<f64> = None;
-        let mut start_clicked = false;
-        let mut stop_clicked = false;
 
         egui::Frame::new()
             .fill(PANEL)
@@ -407,86 +570,6 @@ impl Sampler {
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 6.);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Channel Rack").strong().size(16.).color(INK))
-                        .on_hover_text(
-                            "FL-style стойка: у каждого WAV-канала свои 16 шагов 1/16 \
-                         (PPQ 960 → шаг 240 тиков); такт 4/4 = 3840 тиков",
-                        );
-                    ui.label(
-                        RichText::new(format!("1/16 = {} тиков", sequencer::STEP_TICKS))
-                            .size(11.)
-                            .color(MUTED),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if active {
-                            "Остановить цикл"
-                        } else {
-                            "Запустить цикл"
-                        };
-                        let hover = if active {
-                            "Остановить перебор шагов; обычное прослушивание WAV продолжится"
-                        } else if !engine_ok {
-                            "Подключите аудиовыход"
-                        } else if self.rack.is_empty() {
-                            "Добавьте WAV в стойку: загрузите WAV или нажмите «+ WAV в стойку»"
-                        } else {
-                            "Один такт 4/4 с шага 1: включённые шаги запускают свои WAV-каналы"
-                        };
-                        let response = ui
-                            .add_enabled(engine_ok, panel_button(label, 132., !active))
-                            .on_hover_text(hover);
-                        if response.clicked() {
-                            if active {
-                                stop_clicked = true;
-                            } else {
-                                start_clicked = true;
-                            }
-                        }
-                        ui.add_space(2.);
-                        let mut value = bpm;
-                        let drag = ui
-                            .add(
-                                egui::DragValue::new(&mut value)
-                                    .speed(0.5)
-                                    .range(sequencer::BPM_MIN..=sequencer::BPM_MAX)
-                                    .max_decimals(1)
-                                    .suffix(" BPM"),
-                            )
-                            .on_hover_text(
-                                "Темп 20–300 BPM; при запущенном цикле изменение пересобирает такт",
-                            );
-                        if drag.changed() {
-                            edited_bpm = Some(value);
-                        }
-                        ui.add_space(2.);
-                        let add_hover = if active {
-                            "Остановите цикл, чтобы изменить состав стойки".to_string()
-                        } else if self.loading.is_some() {
-                            "Идёт загрузка WAV".to_string()
-                        } else if !engine_ok {
-                            "Нет аудиовыхода".to_string()
-                        } else if self.current_clip.is_none() {
-                            "Загрузите WAV в семплер".to_string()
-                        } else if at_max {
-                            format!(
-                                "Максимум {} каналов — удалите канал, чтобы добавить новый",
-                                audio_engine::MAX_RACK_CHANNELS
-                            )
-                        } else {
-                            format!(
-                                "Добавить текущий WAV «{current_wav}» как ещё один канал стойки"
-                            )
-                        };
-                        let add = ui
-                            .add_enabled(can_add, panel_button("+ WAV в стойку", 108., false))
-                            .on_hover_text(add_hover);
-                        if add.clicked() {
-                            add_clicked = true;
-                        }
-                    });
-                });
-
                 egui::ScrollArea::vertical()
                     .id_salt("channel_rack")
                     .max_height(rack_scroll)
@@ -508,24 +591,66 @@ impl Sampler {
                         for (row_index, row) in self.rack.rows().iter().enumerate() {
                             let channel = row.channel();
                             let steps = *row.steps();
+                            let is_selected = selected == Some(channel);
                             let assigned = self.rack.insert_label(channel);
                             let insert_text =
                                 assigned.clone().unwrap_or_else(|| "Назначить".into());
                             let label = format!("{}. {}", row_index + 1, row.source());
                             let label_hover = format!(
-                                "{} · {} · asset #{}",
+                                "{} · {} · asset #{}{}",
                                 row.name(),
                                 row.source(),
-                                row.asset().0
+                                row.asset().0,
+                                if is_selected {
+                                    " · выбран для Piano Roll"
+                                } else {
+                                    ""
+                                }
                             );
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(4., 0.);
                                 ui.add_sized(
-                                    [112.0, 26.0],
-                                    egui::Label::new(RichText::new(label).size(12.5).color(INK))
-                                        .truncate(),
+                                    [104.0, 26.0],
+                                    egui::Label::new(
+                                        RichText::new(label)
+                                            .size(12.)
+                                            .color(if is_selected { MINT } else { INK }),
+                                    )
+                                    .truncate(),
                                 )
                                 .on_hover_text(label_hover);
+                                // Row action: make this channel the Piano Roll
+                                // target and switch the lower editor to it.
+                                let piano_button = Button::new(
+                                    RichText::new("Piano Roll").size(10.5).color(if is_selected {
+                                        MINT
+                                    } else {
+                                        INK
+                                    }),
+                                )
+                                .fill(if is_selected { INSERT_ON } else { BUTTON_OFF })
+                                .stroke(if is_selected {
+                                    egui::Stroke::new(1.0, MINT)
+                                } else {
+                                    egui::Stroke::NONE
+                                })
+                                .corner_radius(4)
+                                .min_size(vec2(56., 26.));
+                                let piano_hover = if is_selected {
+                                    format!(
+                                        "Piano Roll уже открыт для «{}» · нажмите, чтобы перейти к нему",
+                                        row.source()
+                                    )
+                                } else {
+                                    format!("Открыть Piano Roll канала «{}»", row.source())
+                                };
+                                if ui
+                                    .add(piano_button)
+                                    .on_hover_text(piano_hover)
+                                    .clicked()
+                                {
+                                    open_piano = Some(channel);
+                                }
                                 let insert_hover = match &assigned {
                                     Some(name) => {
                                         format!("{name} уже назначен · повторный клик сохранит его")
@@ -536,7 +661,7 @@ impl Sampler {
                                 };
                                 let insert_button = Button::new(
                                     RichText::new(insert_text)
-                                        .size(12.)
+                                        .size(11.5)
                                         .color(if assigned.is_some() { MINT } else { INK }),
                                 )
                                 .fill(if assigned.is_some() {
@@ -546,12 +671,12 @@ impl Sampler {
                                 })
                                 .stroke(egui::Stroke::NONE)
                                 .corner_radius(4)
-                                .min_size(vec2(96., 26.));
+                                .min_size(vec2(86., 26.));
                                 if ui.add(insert_button).on_hover_text(insert_hover).clicked() {
                                     assign_clicked = Some(channel);
                                 }
                                 let remove_button = Button::new(
-                                    RichText::new("×").size(15.).color(if can_edit_rack {
+                                    RichText::new("×").size(14.).color(if can_edit_rack {
                                         INK
                                     } else {
                                         MUTED
@@ -560,7 +685,7 @@ impl Sampler {
                                 .fill(BUTTON_OFF)
                                 .stroke(egui::Stroke::NONE)
                                 .corner_radius(4)
-                                .min_size(vec2(24., 26.));
+                                .min_size(vec2(22., 26.));
                                 let remove_hover = if active {
                                     "Остановите цикл, чтобы изменить состав стойки".to_string()
                                 } else if !engine_ok {
@@ -628,32 +753,32 @@ impl Sampler {
                         }
                     });
 
+                let enabled_total = self.rack.enabled_steps();
+                let status = match (active, current) {
+                    (true, Some(step)) => RichText::new(format!(
+                        "Играет · шаг {} из {STEP_COUNT} · шагов: {enabled_total}",
+                        step + 1
+                    ))
+                    .size(12.)
+                    .color(MINT),
+                    (true, None) => {
+                        RichText::new(format!("Цикл запускается… · шагов: {enabled_total}"))
+                            .size(12.)
+                            .color(MUTED)
+                    }
+                    (false, _) if self.rack.is_empty() => {
+                        RichText::new("Остановлен · стойка пуста")
+                            .size(12.)
+                            .color(MUTED)
+                    }
+                    (false, _) => RichText::new(format!(
+                        "Остановлен · каналов: {} · шагов: {enabled_total}",
+                        self.rack.len()
+                    ))
+                    .size(12.)
+                    .color(MUTED),
+                };
                 ui.horizontal(|ui| {
-                    let enabled_total = self.rack.enabled_steps();
-                    let status = match (active, current) {
-                        (true, Some(step)) => RichText::new(format!(
-                            "Играет · шаг {} из {STEP_COUNT} · шагов: {enabled_total}",
-                            step + 1
-                        ))
-                        .size(12.)
-                        .color(MINT),
-                        (true, None) => {
-                            RichText::new(format!("Цикл запускается… · шагов: {enabled_total}"))
-                                .size(12.)
-                                .color(MUTED)
-                        }
-                        (false, _) if self.rack.is_empty() => {
-                            RichText::new("Остановлен · стойка пуста")
-                                .size(12.)
-                                .color(MUTED)
-                        }
-                        (false, _) => RichText::new(format!(
-                            "Остановлен · каналов: {} · шагов: {enabled_total}",
-                            self.rack.len()
-                        ))
-                        .size(12.)
-                        .color(MUTED),
-                    };
                     ui.label(status);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (used, total) = self.rack.insert_usage();
@@ -663,12 +788,42 @@ impl Sampler {
                                 .size(11.)
                                 .color(MUTED),
                         );
+                        let add_hover = if active {
+                            "Остановите цикл, чтобы изменить состав стойки".to_string()
+                        } else if self.loading.is_some() {
+                            "Идёт загрузка WAV".to_string()
+                        } else if !engine_ok {
+                            "Нет аудиовыхода".to_string()
+                        } else if self.current_clip.is_none() {
+                            "Загрузите WAV в семплер".to_string()
+                        } else if at_max {
+                            format!(
+                                "Максимум {} каналов — удалите канал, чтобы добавить новый",
+                                audio_engine::MAX_RACK_CHANNELS
+                            )
+                        } else {
+                            format!(
+                                "Добавить текущий WAV «{current_wav}» как ещё один канал стойки"
+                            )
+                        };
+                        if ui
+                            .add_enabled(can_add, panel_button("+ WAV в стойку", 108., false))
+                            .on_hover_text(add_hover)
+                            .clicked()
+                        {
+                            add_clicked = true;
+                        }
                     });
                 });
             });
 
         if let Some((channel, index)) = toggled {
             self.toggle_step(channel, index);
+        }
+        if let Some(channel) = open_piano
+            && self.rack.select_channel(channel)
+        {
+            self.editor_tab = EditorTab::PianoRoll;
         }
         if let Some(channel) = assign_clicked {
             self.assign_insert(channel);
@@ -679,15 +834,7 @@ impl Sampler {
         if let Some(channel) = remove_clicked {
             self.remove_channel(channel);
         }
-        if let Some(bpm) = edited_bpm {
-            self.set_bpm(bpm);
-        }
-        if start_clicked {
-            self.start_loop();
-        }
-        if stop_clicked {
-            self.stop_loop();
-        }
+        // Tempo and loop start/stop live in the shared editor bar above the tabs.
     }
 
     fn show(&mut self, ui: &mut Ui) {
@@ -697,6 +844,9 @@ impl Sampler {
         {
             self.load(Some(path));
         }
+        // Undo/redo and note deletion shortcuts are handled before widgets so a
+        // focused text edit (checked inside) always wins.
+        self.handle_shortcuts(ui);
         let position = self.engine.as_ref().map_or(0, AudioEngine::position);
         let loop_position = self.engine.as_ref().and_then(AudioEngine::loop_position);
         let sample_rate = self
@@ -714,39 +864,87 @@ impl Sampler {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(12., 8.);
                 self.header(ui);
-                ui.add_space(10.);
-                let name = self
-                    .source
-                    .as_deref()
-                    .and_then(|p| p.file_name())
-                    .map(|s| s.to_string_lossy())
-                    .unwrap_or("Orbit.wav  ·  Демо".into());
-                let title = if self.loading.is_some() {
-                    "Загрузка…"
+                // The Piano Roll tab drops the separate filename title and
+                // shrinks the waveform to its 56 px strip so the grid keeps a
+                // usable height at the 990x620 minimum window. The Rack tab
+                // keeps the R3 layout.
+                let piano_tab = self.editor_tab == EditorTab::PianoRoll
+                    && self.rack.selected_channel().is_some();
+                if self.editor_tab == EditorTab::PianoRoll && !piano_tab {
+                    // The selected channel disappeared: fall back to the rack.
+                    self.editor_tab = EditorTab::Rack;
+                }
+                if piano_tab {
+                    ui.add_space(2.);
                 } else {
-                    &name
+                    ui.add_space(10.);
+                    let name = self
+                        .source
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or("Orbit.wav  ·  Демо".into());
+                    let title = if self.loading.is_some() {
+                        "Загрузка…".to_owned()
+                    } else {
+                        name.into_owned()
+                    };
+                    ui.add(egui::Label::new(RichText::new(title).size(20.).color(INK)).truncate());
+                }
+                // The waveform yields height to the manual controls, the editor
+                // panel and the hint; at the 990x620 minimum it stays a compact
+                // 56 px strip and the rack rows / Piano Roll grid scroll inside
+                // their own bounded area.
+                let wave_height = if piano_tab {
+                    56.0
+                } else {
+                    (ui.available_height() - 360.0).clamp(56.0, 160.0)
                 };
-                ui.add(egui::Label::new(RichText::new(title).size(20.).color(INK)).truncate());
-                // The waveform yields height to the manual controls, the
-                // Channel Rack panel and the hint; at the 990x620 minimum it
-                // stays a compact 56 px strip and the rack rows scroll inside
-                // their own bounded area (five rows fit at 1110x720).
-                let wave_height = (ui.available_height() - 360.0).clamp(56.0, 160.0);
                 waveform::draw(ui, self.wave.as_ref(), position, wave_height);
-                ui.add_space(6.);
+                if !piano_tab {
+                    ui.add_space(6.);
+                }
                 self.controls(ui, position > 0 || loop_position.is_some());
-                ui.add_space(8.);
-                self.sequence_panel(ui, loop_position, sample_rate);
-                ui.add_space(6.);
+                if !piano_tab {
+                    ui.add_space(8.);
+                }
+                // Shared bar: Channel Rack / Piano Roll tabs + BPM + loop
+                // start/stop, so R3 transport controls stay reachable from both
+                // tabs while manual waveform/Play/Stop remain above.
+                self.editor_bar(ui);
+                match self.editor_tab {
+                    EditorTab::Rack => self.sequence_panel(ui, loop_position, sample_rate),
+                    EditorTab::PianoRoll => {
+                        let step =
+                            loop_position.map(|position| step_at(position, self.rack.bpm(), sample_rate));
+                        piano_roll::show(
+                            ui,
+                            &mut self.rack,
+                            &mut self.engine,
+                            &mut self.error,
+                            step,
+                        );
+                    }
+                }
+                if !piano_tab {
+                    ui.add_space(6.);
+                }
                 let hint = if let Some(message) = &self.error {
-                    RichText::new(message).color(Color32::LIGHT_RED)
+                    RichText::new(message).size(14.).color(Color32::LIGHT_RED)
+                } else if self.editor_tab == EditorTab::PianoRoll {
+                    RichText::new(
+                        "Клик — выбрать/создать · тянуть — перенос/длина · Delete — удалить · Ctrl+Z / Ctrl+Y",
+                    )
+                    .size(12.)
+                    .color(MUTED)
                 } else {
                     RichText::new(
                         "Пробел — запуск с начала      Esc — стоп      WAV можно перетащить в окно",
                     )
+                    .size(14.)
                     .color(MUTED)
                 };
-                ui.add(egui::Label::new(hint.size(14.)).truncate());
+                ui.add(egui::Label::new(hint).truncate());
             });
     }
 }
@@ -768,9 +966,9 @@ fn button(label: &str, width: f32, primary: bool) -> Button<'_> {
         .min_size(vec2(width, 38.))
 }
 
-/// Compact button for the Channel Rack panel. Secondary buttons use the darker
-/// `BUTTON_OFF` fill so they stay visible on the `PANEL` surface.
-fn panel_button(label: &str, width: f32, primary: bool) -> Button<'_> {
+/// Compact button for the Channel Rack / Piano Roll panels. Secondary buttons
+/// use the darker `BUTTON_OFF` fill so they stay visible on the `PANEL` surface.
+pub(crate) fn panel_button(label: &str, width: f32, primary: bool) -> Button<'_> {
     let (fg, bg) = if primary {
         (BG, MINT)
     } else {
@@ -781,4 +979,62 @@ fn panel_button(label: &str, width: f32, primary: bool) -> Button<'_> {
         .stroke(egui::Stroke::NONE)
         .corner_radius(5)
         .min_size(vec2(width, 30.))
+}
+
+/// Tab button for the shared editor bar: the active tab uses the primary mint
+/// fill, the other one the quieter `BUTTON_OFF` fill.
+fn tab_button(label: &str, width: f32, selected: bool) -> Button<'_> {
+    let (fg, bg) = if selected {
+        (BG, MINT)
+    } else {
+        (INK, BUTTON_OFF)
+    };
+    Button::new(RichText::new(label).size(12.5).color(fg))
+        .fill(bg)
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(5)
+        .min_size(vec2(width, 30.))
+}
+
+/// Short label for the Piano Roll tab, e.g. `"Piano Roll · 1. Orbit.wav"`.
+/// Long WAV filenames are truncated so both tabs and the BPM/loop controls fit
+/// the shared bar at the minimum window width.
+fn piano_tab_label(row_label: &str) -> String {
+    const MAX_CHARS: usize = 16;
+    let mut short: String = row_label.chars().take(MAX_CHARS).collect();
+    if row_label.chars().count() > MAX_CHARS {
+        short.push('…');
+    }
+    format!("Piano Roll · {short}")
+}
+
+/// Whether Esc should trigger the R2/R3 global manual stop this frame.
+///
+/// Text editing keeps its existing suppression (Esc belongs to the field). While
+/// a Piano Roll drag preview is active, Esc only abandons that preview
+/// (`piano_roll::grid_contents` calls `ChannelRack::cancel_drag`) and this
+/// helper returns `false`, so the same Esc does not also send the engine's
+/// global `Stop`/`stop_without_command` and retire the playing loop. The
+/// explicit manual Stop button and Space are not gated by this helper.
+fn escape_stops_manual(editing: bool, dragging: bool, escape_pressed: bool) -> bool {
+    !editing && !dragging && escape_pressed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_during_a_piano_roll_drag_cancels_only_the_preview_not_the_loop() {
+        // Idle: Esc is the R2/R3 global manual stop.
+        assert!(escape_stops_manual(false, false, true));
+        // Drag preview active: Esc is left entirely to the Piano Roll cancel
+        // path; the active loop/manual playback is not stopped.
+        assert!(!escape_stops_manual(false, true, true));
+        // Text editing keeps suppressing the global stop with or without drag.
+        assert!(!escape_stops_manual(true, false, true));
+        assert!(!escape_stops_manual(true, true, true));
+        // No Esc press never stops.
+        assert!(!escape_stops_manual(false, false, false));
+    }
 }

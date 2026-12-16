@@ -3,8 +3,24 @@
 
 use std::collections::BTreeMap;
 
+pub mod edit;
+pub use edit::{EditError, PatternEdit, PatternHistory};
+
 pub type Tick = u64;
 pub const PPQ: Tick = 960;
+
+/// One 1/16-note step of the Piano Roll / Channel Rack grid: a quarter of
+/// [`PPQ`], i.e. 240 ticks at the current resolution.
+pub const STEP_TICKS: Tick = PPQ / 4;
+
+/// Number of 1/16-note steps in one 4/4 bar (see [`STEP_TICKS`]).
+pub const STEP_COUNT: usize = 16;
+
+// Compile-time guard: the step grid must keep spanning exactly one 4/4 bar.
+const _: () = {
+    assert!(STEP_TICKS * 4 == PPQ);
+    assert!((STEP_COUNT as Tick) * STEP_TICKS == 4 * PPQ);
+};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct PatternId(pub u64);
@@ -15,7 +31,7 @@ pub struct InsertId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct AssetId(pub u64);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub channel: ChannelId,
     pub start: Tick,
@@ -24,7 +40,7 @@ pub struct Note {
     pub velocity: u8,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pattern {
     pub name: String,
     pub length: Tick,
@@ -168,12 +184,49 @@ impl Project {
         id
     }
 
+    /// Adds an empty pattern at `length` ticks, with `name` and no notes or
+    /// chord annotations, and returns the smallest unused positive
+    /// [`PatternId`].
+    ///
+    /// IDs start at 1, and holes left by removed patterns are reused.
+    /// [`Project::new`] itself does not create any pattern.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if every positive `u64` pattern ID is already occupied,
+    /// which cannot happen in practice.
+    pub fn add_pattern(&mut self, name: impl Into<String>, length: Tick) -> PatternId {
+        let id = (1..=u64::MAX)
+            .map(PatternId)
+            .find(|id| !self.patterns.contains_key(id))
+            .expect("all positive PatternId values are already in use");
+        self.patterns.insert(
+            id,
+            Pattern {
+                name: name.into(),
+                length,
+                notes: Vec::new(),
+                chords: Vec::new(),
+            },
+        );
+        id
+    }
+
     /// Removes and returns the rack channel `channel`, or `None` if it is
-    /// unknown. The channel's previously assigned insert becomes free for
-    /// routing again; other channels, their assignments, playlist placements,
-    /// patterns, and mixer entries are left unchanged.
+    /// unknown.
+    ///
+    /// After a known channel is removed, every pattern loses all notes whose
+    /// `channel` equals it so that no dangling notes remain; pattern names,
+    /// lengths and chord annotations, other channels' notes, mixer entries,
+    /// assignments and playlist placements are left unchanged. An unknown
+    /// channel returns `None` without touching any pattern. The removed
+    /// channel's previously assigned insert becomes free for routing again.
     pub fn remove_channel(&mut self, channel: ChannelId) -> Option<Channel> {
-        self.channels.remove(&channel)
+        let removed = self.channels.remove(&channel)?;
+        for pattern in self.patterns.values_mut() {
+            pattern.notes.retain(|note| note.channel != channel);
+        }
+        Some(removed)
     }
 
     /// Idempotent one-click assignment. Playlist audio also reserves inserts.
@@ -616,7 +669,16 @@ mod tests {
             vec![(3, "Hat".into(), "sampler:12".into(), Some(1))]
         );
         assert_eq!(after.inserts, before.inserts);
-        assert_eq!(after.patterns, before.patterns);
+        // R4: removing a channel now also strips its notes from every pattern.
+        // The pattern itself (id, name, length, chords) survives; only Kick's
+        // note disappears.
+        assert_eq!(after.patterns.len(), 1);
+        let (pattern_id, name, length, notes, chords) = &after.patterns[0];
+        assert_eq!(*pattern_id, 5);
+        assert_eq!(name, "Verse");
+        assert_eq!(*length, 4 * PPQ);
+        assert!(notes.is_empty());
+        assert_eq!(chords, &vec![(0u64, "C".to_string())]);
         assert_eq!(after.playlist, before.playlist);
         assert_eq!(after.bpm_bits, before.bpm_bits);
         assert_eq!(after.master_db_bits, before.master_db_bits);

@@ -3723,6 +3723,7 @@ dependencies = [
  "audio_engine",
  "clap",
  "eframe",
+ "midi_utils",
  "project_model",
  "rfd",
  "serde_json",
