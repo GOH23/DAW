@@ -1,5 +1,6 @@
-//! Control-plane contracts. No network client or model is loaded in stage one.
+//! Local model adapters and control-plane contracts.
 #![forbid(unsafe_code)]
+pub mod flash;
 
 use std::path::PathBuf;
 
@@ -7,6 +8,7 @@ use std::path::PathBuf;
 pub struct JobId(pub u64);
 
 pub enum Task {
+    Flash(flash::Request),
     DraftScore {
         lyrics: String,
         tags: Vec<String>,

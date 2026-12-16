@@ -1,0 +1,80 @@
+//! Exercise the actual binary without starting eframe or touching the user's DAW.
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+const EXE: &str = env!("CARGO_BIN_EXE_daw");
+
+#[test]
+fn mcp_negotiates_and_reports_disconnected_studio() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(EXE)
+        .arg("mcp")
+        .env("DAW_HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut read = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}
+    }})).unwrap();
+    let init = read();
+    assert_eq!(init["result"]["serverInfo"]["name"], "daw");
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+    )
+    .unwrap();
+    let list = read();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 8);
+    assert!(tools.iter().any(|t| t["name"] == "ace_generate"
+        && t["inputSchema"]["properties"]["caption"]["type"] == "string"));
+    writeln!(input,"{}",json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"daw_status","arguments":{}}})).unwrap();
+    assert_eq!(read()["result"]["isError"], true);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn configs_reference_this_binary_and_the_correct_transport() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["codex", "claude", "opencode", "dsh"] {
+        let result = Command::new(EXE)
+            .args(["config", name])
+            .env("DAW_HOME", root.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(text.contains("DAW_HOME") && text.contains("mcp"));
+        let quoted_exe =
+            serde_json::to_string(&std::env::current_dir().unwrap().join(EXE)).unwrap();
+        assert!(text.contains(&quoted_exe));
+        match name {
+            "codex" => assert!(text.starts_with("[mcp_servers.daw]")),
+            "claude" => assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap()["mcpServers"]["daw"]["type"],
+                "stdio"
+            ),
+            "opencode" => assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap()["mcp"]["daw"]["type"],
+                "local"
+            ),
+            "dsh" => assert!(
+                text.contains("@deepseek-ai/dsh-mcp-client") && text.contains("transport: stdio")
+            ),
+            _ => unreachable!(),
+        }
+    }
+}

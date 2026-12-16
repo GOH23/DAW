@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod agents;
+mod flash;
+mod studio;
 mod waveform;
+
+use clap::Parser;
+use studio_control::Profile;
 
 use audio_engine::{AudioEngine, Clip, decode_wav, load_wav};
 use eframe::egui::{self, Align, Button, Color32, Key, Layout, RichText, Ui, pos2, vec2};
@@ -18,24 +24,56 @@ const MUTED: Color32 = Color32::from_rgb(158, 170, 192);
 const MINT: Color32 = Color32::from_rgb(91, 226, 189);
 const PANEL: Color32 = Color32::from_rgb(48, 55, 69);
 
-fn main() -> eframe::Result {
+#[derive(Parser)]
+#[command(name = "daw", about = "Rust DAW · ACE Music V1 Flash · MCP")]
+struct Options {
+    /// Enable local MCP and CLI access to this window.
+    #[arg(long)]
+    control: bool,
+    #[command(subcommand)]
+    mode: Option<Mode>,
+    /// Optional WAV to load on startup.
+    wav: Option<PathBuf>,
+}
+
+#[derive(clap::Subcommand)]
+enum Mode {
+    /// Serve the MCP protocol on stdin/stdout.
+    Mcp,
+    /// Print configuration for an external client.
+    Config { client: Profile },
+    /// Control the open DAW and print JSON.
+    Ctl {
+        #[command(subcommand)]
+        command: studio_control::Command,
+    },
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> anyhow::Result<()> {
+    let opts = Options::parse();
+    match opts.mode {
+        Some(Mode::Mcp) => studio_control::serve().await?,
+        Some(Mode::Config { client }) => println!("{}", client.config()?),
+        Some(Mode::Ctl { command }) => println!("{}", studio_control::call(command).await?),
+        None => gui(opts.wav, opts.control).map_err(|e| anyhow::anyhow!("{e}"))?,
+    }
+    Ok(())
+}
+
+fn gui(wav: Option<PathBuf>, control: bool) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([820.0, 420.0])
-            .with_min_inner_size([620.0, 380.0]),
+            .with_inner_size([1110.0, 720.0])
+            .with_min_inner_size([990.0, 620.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "DAW · Семплер",
+        "DAW · Studio",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
-            let mut app = Sampler {
-                source: std::env::args_os().nth(1).map(PathBuf::from),
-                ..Default::default()
-            };
-            app.connect();
-            Ok(Box::new(app))
+            Ok(Box::new(studio::Studio::new(wav, control)))
         }),
     )
 }
@@ -154,21 +192,23 @@ impl Sampler {
             return;
         };
         let ready = self.wave.is_some() && !engine.failed();
-        let trigger = ui.input_mut(|input| {
-            let fresh = input.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Key {
-                        key: Key::Space,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    }
-                )
+        let editing = ui.ctx().text_edit_focused();
+        let trigger = !editing
+            && ui.input_mut(|input| {
+                let fresh = input.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key: Key::Space,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                });
+                input.consume_key(egui::Modifiers::NONE, Key::Space) && fresh
             });
-            input.consume_key(egui::Modifiers::NONE, Key::Space) && fresh
-        });
-        let stop = ui.input(|input| input.key_pressed(Key::Escape));
+        let stop = !editing && ui.input(|input| input.key_pressed(Key::Escape));
         ui.horizontal(|ui| {
             let label = if active {
                 "     С начала"
@@ -214,9 +254,8 @@ impl Sampler {
     }
 }
 
-impl eframe::App for Sampler {
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.poll();
+impl Sampler {
+    fn show(&mut self, ui: &mut Ui) {
         if self.loading.is_none()
             && let Some(path) =
                 ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))

@@ -7,6 +7,7 @@ members = [
     "crates/midi_utils",
     "crates/sample_browser",
     "crates/ai_bridge",
+    "crates/studio_control",
 ]
 default-members = ["crates/ui"]
 
@@ -19,3 +20,9 @@ publish = false
 [workspace.dependencies]
 audio_engine = { path = "crates/audio_engine" }
 project_model = { path = "crates/project_model" }
+ai_bridge = { path = "crates/ai_bridge" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "process"] }
+clap = { version = "4.6", features = ["derive"] }

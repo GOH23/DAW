@@ -9,7 +9,7 @@ use symphonia::core::{
 };
 
 // Bound both the decoded and resampled buffers for the in-memory prototype.
-const MAX_FRAMES: usize = 1 << 24;
+const MAX_FRAMES: usize = 48_000 * 605;
 
 pub struct Clip {
     pub(super) frames: Box<[[f32; 2]]>,
