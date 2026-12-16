@@ -37,7 +37,10 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 10);
+    assert!(tools.iter().any(|t| t["name"] == "daw_native_render"
+        && t["inputSchema"]["properties"]["model"]["type"] == "string"));
+    assert!(tools.iter().any(|t| t["name"] == "daw_native_cancel"));
     assert!(tools.iter().any(|t| t["name"] == "ace_generate"
         && t["inputSchema"]["properties"]["caption"]["type"] == "string"));
     writeln!(input,"{}",json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"daw_status","arguments":{}}})).unwrap();
@@ -77,4 +80,44 @@ fn configs_reference_this_binary_and_the_correct_transport() {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn catalog_and_invalid_offline_import_need_no_gui_or_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(EXE)
+            .env("DAW_HOME", dir.path())
+            .arg("model")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let list = run(&["list"]);
+    assert!(list.status.success());
+    let json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let models = json["models"].as_array().unwrap();
+    assert!(models.iter().all(|m| m["installed"] == false));
+    assert!(
+        models
+            .iter()
+            .any(|m| m["id"] == "melody" && m["engine"] == "Rust")
+    );
+    assert!(models.iter().any(|m| m["id"] == "flash-q4"));
+    let file = dir.path().join("broken.gguf");
+    std::fs::write(&file, b"broken").unwrap();
+    assert!(
+        !run(&["install", "flash-q4", "--file", file.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(!run(&["verify", "flash-q4"]).status.success());
+    assert!(!run(&["run", "melody"]).status.success());
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("models"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!dir.path().join("audio").exists());
 }

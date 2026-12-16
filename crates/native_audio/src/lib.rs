@@ -1,0 +1,270 @@
+//! Native studio tasks. No network during inference and no work in the audio callback.
+mod catalog;
+mod gguf;
+mod melody;
+
+use anyhow::{Context, Result, bail, ensure};
+pub use catalog::{MODELS, Model, find};
+pub use gguf::library_path;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub id: String,
+    pub prompt: String,
+    pub lyrics: String,
+    pub seconds: u32,
+    pub seed: u32,
+    pub bpm: f64,
+    pub cpu: bool,
+    pub input: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+pub struct Output {
+    pub files: Vec<PathBuf>,
+    pub abc: Option<String>,
+}
+
+impl Request {
+    pub fn validate(&self) -> Result<Model> {
+        let m = find(&self.id)?;
+        ensure!(
+            m.separation() || self.input.is_none(),
+            "WAV нужен только для demucs"
+        );
+        if m.native_rust() || m.separation() {
+            ensure!(
+                self.lyrics.is_empty() && self.prompt.is_empty(),
+                "Модель не принимает текст"
+            );
+        }
+        if m.native_rust() {
+            ensure!((20.0..=300.0).contains(&self.bpm), "Темп от 20 до 300 BPM");
+        } else if m.separation() {
+            ensure!(
+                self.input.as_ref().is_some_and(|p| p.is_file()),
+                "Выберите исходный WAV"
+            );
+        } else {
+            ensure!(!self.prompt.trim().is_empty(), "Введите описание");
+            ensure!(
+                !self.prompt.contains('|'),
+                "Для одного трека уберите символ |"
+            );
+            ensure!(
+                self.prompt.len() + self.lyrics.len() <= 16_384,
+                "Сократите запрос"
+            );
+            ensure!(
+                m.vocals() || self.lyrics.is_empty(),
+                "Эта модель не принимает слова"
+            );
+            ensure!(
+                (1..=m.max_seconds()).contains(&self.seconds),
+                "Длина от 1 до {} секунд",
+                m.max_seconds()
+            );
+        }
+        Ok(m)
+    }
+}
+impl Model {
+    pub fn max_seconds(self) -> u32 {
+        if self.vocals() { 300 } else { 30 }
+    }
+}
+
+/// Perform expensive checks, then isolate GGML drivers and their memory lifetime
+/// in another copy of this Rust binary. Cancellation cannot corrupt the library.
+pub fn run(
+    home: &Path,
+    job: &Request,
+    mut progress: impl FnMut(Option<u64>) -> Result<()>,
+) -> Result<Output> {
+    let model = job.validate()?;
+    if !model.native_rust() {
+        ensure!(
+            library_path()?.is_file(),
+            "Нет библиотеки audio.cpp. См. docs/native.md"
+        );
+    }
+    let weights = model.verify(home, &mut |n| progress(Some(n)))?;
+    progress(None)?;
+    let audio = home.join("audio");
+    fs::create_dir_all(&audio)?;
+    let dir = tempfile::Builder::new()
+        .prefix("native-")
+        .tempdir_in(&audio)?;
+    let folder = dir.path();
+    let mut result = Output::default();
+    if model.native_rust() {
+        let (pcm, abc) = melody::generate(&weights, job.seed, job.bpm)?;
+        write_audio(&folder.join("melody.wav"), &pcm, 48000, 1)?;
+        result.abc = Some(abc);
+    } else {
+        let log = folder.join("worker.log");
+        let input = serde_json::to_vec(&(job, folder))?;
+        let mut cmd = Command::new(std::env::current_exe()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let mut child = cmd
+            .arg("model-worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(File::create(&log)?)
+            .spawn()?;
+        let mut wait = || -> Result<()> {
+            child
+                .stdin
+                .take()
+                .context("Нет входа обработчика")?
+                .write_all(&input)?;
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    if !status.success() {
+                        let log = fs::read(&log)?;
+                        let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(1024)..]);
+                        bail!("Сбой модели ({status}) · {}", tail.trim());
+                    }
+                    break;
+                }
+                progress(None)?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(())
+        };
+        if let Err(err) = wait() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    }
+    progress(None)?;
+    let mut wavs = fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
+    wavs.retain(|f| f.path().extension().is_some_and(|s| s == "wav"));
+    wavs.sort_by_key(|f| f.file_name());
+    ensure!(
+        wavs.len() == if model.separation() { 4 } else { 1 },
+        "Не получен полный набор WAV"
+    );
+    let token = folder.file_name().unwrap().to_string_lossy();
+    for file in wavs {
+        let out = audio.join(format!(
+            "{}-{}-{}",
+            model.id,
+            token.trim_start_matches("native-"),
+            file.file_name().to_string_lossy()
+        ));
+        // Link within the same filesystem without overwriting existing takes.
+        if let Err(e) = fs::hard_link(file.path(), &out) {
+            for previous in result.files {
+                let _ = fs::remove_file(previous);
+            }
+            return Err(e.into());
+        }
+        result.files.push(out);
+    }
+    Ok(result)
+}
+
+/// Internal one-shot entry point. The parent owns the temporary output folder.
+pub fn worker(home: &Path) -> Result<()> {
+    let (job, folder): (Request, PathBuf) =
+        serde_json::from_reader(std::io::stdin().take(128 * 1024))?;
+    let model = job.validate()?;
+    let parent = home.join("audio").canonicalize()?;
+    ensure!(
+        folder.canonicalize()?.parent() == Some(&parent)
+            && folder
+                .file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("native-")),
+        "Недопустимый каталог рендера"
+    );
+    ensure!(
+        !model.native_rust() && model.installed(home),
+        "Неверные веса"
+    );
+    gguf::run(model, &model.path(home), &job, &folder)
+}
+
+fn write_audio(path: &Path, pcm: &[f32], sample_rate: u32, channels: u16) -> Result<()> {
+    ensure!(
+        !pcm.is_empty() && pcm.iter().all(|x| x.is_finite()),
+        "Модель вернула некорректный звук"
+    );
+    let writer = BufWriter::new(File::create_new(path)?);
+    let mut wav = hound::WavWriter::new(
+        writer,
+        hound::WavSpec {
+            channels,
+            sample_rate,
+            bits_per_sample: 24,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for &x in pcm {
+        wav.write_sample((x.clamp(-1., 1.) * 8388607.).round() as i32)?;
+    }
+    wav.finalize()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn job(id: &str) -> Request {
+        Request {
+            id: id.into(),
+            prompt: String::new(),
+            lyrics: String::new(),
+            seed: 7,
+            bpm: 120.,
+            cpu: true,
+            seconds: 10,
+            input: None,
+        }
+    }
+    #[test]
+    fn requests_reject_missing_inputs_and_incompatible_settings() {
+        let mut j = job("flash-q4");
+        assert!(j.validate().is_err());
+        j.prompt = "Jazz piano".into();
+        j.lyrics = "Blue skies".into();
+        assert!(j.validate().is_ok());
+        j.id = "stable-sfx".into();
+        assert!(j.validate().is_err());
+        j.lyrics.clear();
+        j.seconds = 31;
+        assert!(j.validate().is_err());
+        j.seconds = 3;
+        assert!(j.validate().is_ok());
+        j.input = Some("unknown.wav".into());
+        assert!(j.validate().is_err());
+        assert!(job("demucs").validate().is_err());
+        let mut tune = job("melody");
+        assert!(tune.validate().is_ok());
+        tune.bpm = f64::NAN;
+        assert!(tune.validate().is_err());
+    }
+    #[test]
+    fn bad_pcm_is_rejected_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mix.wav");
+        assert!(write_audio(&file, &[f32::NAN], 48000, 1).is_err());
+        assert!(!file.exists());
+        write_audio(&file, &[0.5, -1.0, 0., 0.], 48000, 2).unwrap();
+        let wav = hound::WavReader::open(file).unwrap();
+        assert_eq!(wav.spec().bits_per_sample, 24);
+        assert_eq!(wav.duration(), 2);
+    }
+}

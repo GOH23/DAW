@@ -316,6 +316,35 @@ impl ChannelRack {
         self.active = false;
     }
 
+    pub fn starter(
+        &mut self,
+        clips: Vec<Clip>,
+        transport: &mut dyn RackTransport,
+    ) -> Result<(), String> {
+        // Stage everything locally and publish just one complete rack.
+        let mut candidate = ChannelRack::default();
+        let mut offline: Option<audio_engine::AudioEngine> = None;
+        let beats: [&[usize]; 4] = [&[], &[0, 4, 8, 11, 12], &[4, 12], &[2, 6, 9, 10, 14, 15]];
+        if clips.len() != beats.len() {
+            return Err("Неполный набор стартовых семплов".into());
+        }
+        for (i, clip) in clips.into_iter().enumerate() {
+            let steps = std::array::from_fn(|s| beats[i].contains(&s));
+            candidate.add_row(
+                format!("{}.wav", crate::factory::SOUNDS[i].0),
+                clip,
+                steps,
+                None,
+            )?;
+        }
+        candidate.apply_abc("L:1/16\nK:C\nC2 z E G2 E2 D2 z C E2 D2 |", &mut offline)?;
+        candidate.history.clear();
+        candidate.piano.clear_note_state();
+        transport.set_rack(candidate.prospective_rack(None))?;
+        *self = candidate;
+        Ok(())
+    }
+
     /// Add the first/only channel with the R2 default steps (1, 5, 9, 13).
     pub fn add_default_channel(
         &mut self,
@@ -323,7 +352,7 @@ impl ChannelRack {
         clip: Clip,
         transport: &mut dyn RackTransport,
     ) -> Result<ChannelId, String> {
-        self.add_row(source, clip, DEFAULT_STEPS, transport)
+        self.add_row(source, clip, DEFAULT_STEPS, Some(transport))
     }
 
     /// Add another WAV sampler channel with all 16 steps off.
@@ -333,7 +362,7 @@ impl ChannelRack {
         clip: Clip,
         transport: &mut dyn RackTransport,
     ) -> Result<ChannelId, String> {
-        self.add_row(source, clip, [false; STEP_COUNT], transport)
+        self.add_row(source, clip, [false; STEP_COUNT], Some(transport))
     }
 
     fn add_row(
@@ -341,7 +370,7 @@ impl ChannelRack {
         source: String,
         clip: Clip,
         steps: [bool; STEP_COUNT],
-        transport: &mut dyn RackTransport,
+        transport: Option<&mut dyn RackTransport>,
     ) -> Result<ChannelId, String> {
         if self.rows.len() >= MAX_RACK_CHANNELS {
             return Err(format!(
@@ -360,7 +389,7 @@ impl ChannelRack {
         // clip. Cloning a Clip only shares its PCM buffer.
         let mut rack = self.prospective_rack(None);
         let _ = rack.insert(channel, clip.clone());
-        match transport.set_rack(rack) {
+        match transport.map_or(Ok(()), |out| out.set_rack(rack)) {
             Ok(()) => {
                 self.rows.push(RackRow {
                     channel,
@@ -1223,6 +1252,29 @@ mod tests {
             }
             self.stops += 1;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn starter_installs_one_snapshot_and_plays_all_four_parts() {
+        let mut transport = FakeTransport::new(48000);
+        let mut rack = ChannelRack::default();
+        let kit = crate::factory::kit(48000).unwrap();
+        transport.fail_set_rack = true;
+        assert!(rack.starter(kit.clone(), &mut transport).is_err());
+        assert!(rack.is_empty());
+        transport.fail_set_rack = false;
+        rack.starter(kit, &mut transport).unwrap();
+        assert_eq!(transport.racks.len(), 1);
+        assert_eq!(transport.last_rack().len(), 4);
+        assert_eq!(rack.enabled_steps(), 21);
+        assert!(!rack.can_undo());
+        rack.start(&mut transport).unwrap();
+        let events = note_ons(&transport.starts[0]);
+        assert_eq!(events.len(), 21);
+        assert!(events.iter().any(|entry| entry.2 == 67));
+        for row in rack.rows() {
+            assert!(events.iter().any(|entry| entry.1 == row.channel()));
         }
     }
 

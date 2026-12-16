@@ -689,7 +689,7 @@ fn rack_of(channels: &[(u64, Clip)]) -> Rack {
 }
 
 /// One 1/16 note on `channel` at zero-based `step` (240 ticks = 6 000 frames
-/// at 120 BPM / 48 kHz). Key and velocity do not affect the renderer.
+/// at 120 BPM / 48 kHz). C4 and velocity 100 preserve the original sound.
 fn step_note(channel: u64, step: usize) -> Note {
     let step_ticks = PPQ / 4;
     Note {
@@ -878,12 +878,12 @@ fn two_note_ons_on_one_channel_same_frame_start_one_voice_each() {
     let second = rt.voices[1].unwrap();
     assert_eq!(
         (second.channel, second.order, second.pos),
-        (ChannelId(1), 1, 128)
+        (ChannelId(1), 1, 161)
     );
     assert_eq!(rt.next_order, 2);
-    // Both voices play the same clip: at frame 64 each contributes 0.125.
-    assert_eq!(&samples[128..130], &[0.25, -0.125]);
-    assert_eq!(&samples[254..256], &[0.25, -0.125]);
+    // The second voice plays a major third up, at 90% gain.
+    assert_eq!(&samples[128..130], &[0.2375, -0.11875]);
+    assert_eq!(&samples[254..256], &[0.2375, -0.11875]);
 }
 
 #[test]
@@ -1108,8 +1108,10 @@ fn stop_loop_releases_rack_voices_and_keeps_manual_legacy_voice() {
     // The manual voice plays on normally after the loop is gone.
     let more = render_interleaved(&mut rt, 100, &[100], 2);
     assert!(
-        more.chunks_exact(2)
-            .all(|pair| pair == &[0.5f32, -0.25][..])
+        more.as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| *pair == [0.5f32, -0.25])
     );
     assert_eq!(rt.cursor, Some(228));
     assert_eq!(active_voices(&rt), 0);
@@ -1415,8 +1417,10 @@ fn replacing_the_loop_plan_leaves_sounding_rack_voices_to_finish() {
     assert!(rt.pending_plan.is_none());
     assert!(
         second
-            .chunks_exact(2)
-            .all(|pair| pair == &[0.25f32, -0.125][..])
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| *pair == [0.25f32, -0.125])
     );
     assert_eq!(rt.voices[0].unwrap().pos, 256);
     assert_eq!(active_voices(&rt), 1);
@@ -1534,8 +1538,10 @@ fn rack_return_queue_applies_backpressure_without_dropping_or_panicking() {
     // position 128 without restarting.
     assert!(
         second
-            .chunks_exact(2)
-            .all(|pair| pair == &[0.5f32, -0.5][..])
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| *pair == [0.5f32, -0.5])
     );
     assert_eq!(rt.voices[0].unwrap().pos, 256);
 
@@ -1544,8 +1550,10 @@ fn rack_return_queue_applies_backpressure_without_dropping_or_panicking() {
     let third = render_interleaved(&mut rt, 128, &[128], 2);
     assert!(
         third
-            .chunks_exact(2)
-            .all(|pair| pair == &[0.5f32, -0.5][..])
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| *pair == [0.5f32, -0.5])
     );
     assert_eq!(rack_level(&rt.rack), 0.5);
     assert_eq!(rack_level(rt.pending_rack.as_ref().unwrap()), 0.375);
@@ -1571,8 +1579,10 @@ fn rack_return_queue_applies_backpressure_without_dropping_or_panicking() {
     assert_eq!(rt.voices[0].unwrap().pos, 512);
     assert!(
         fourth
-            .chunks_exact(2)
-            .all(|pair| pair == &[0.625f32, -0.625][..])
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| *pair == [0.625f32, -0.625])
     );
     assert_eq!(ui.retired_racks.slots(), 2);
     let third_returned = ui.retired_racks.pop().unwrap();
@@ -1592,8 +1602,10 @@ fn rack_return_queue_applies_backpressure_without_dropping_or_panicking() {
     // Nothing retained; the active rack keeps playing.
     let last = render_interleaved(&mut rt, 128, &[64], 2);
     assert!(
-        last.chunks_exact(2)
-            .all(|pair| pair == &[0.625f32, -0.625][..])
+        last.as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| *pair == [0.625f32, -0.625])
     );
     assert_eq!(rt.voices[0].unwrap().pos, 640);
     assert!(rt.pending_rack.is_none());
@@ -1921,6 +1933,9 @@ fn free_slot_is_lowest_index_and_order_ties_steal_the_lowest_slot() {
         (2, constant_clip(100, 0.5, -0.5)),
     ]);
     let voice = |channel: u64, order: u64| Voice {
+        step: 1 << 32,
+        phase: 0,
+        velocity: 100,
         channel: ChannelId(channel),
         pos: 0,
         order,
@@ -1928,13 +1943,13 @@ fn free_slot_is_lowest_index_and_order_ties_steal_the_lowest_slot() {
     };
 
     // Lowest-index free slot wins over later free slots.
-    for slot in 0..MAX_VOICES {
-        rt.voices[slot] = Some(voice(1, 100 + slot as u64));
+    for (slot, entry) in rt.voices.iter_mut().enumerate() {
+        *entry = Some(voice(1, 100 + slot as u64));
     }
     rt.voices[3] = None;
     rt.voices[9] = None;
     rt.next_order = 7;
-    rt.trigger_rack_voice(ChannelId(2));
+    rt.trigger_rack_voice(ChannelId(2), 60, 100);
     assert_eq!(rt.voices[3].unwrap(), voice(2, 7));
     assert!(rt.voices[9].is_none(), "only the lowest free slot is used");
     assert_eq!(rt.next_order, 8);
@@ -1944,14 +1959,14 @@ fn free_slot_is_lowest_index_and_order_ties_steal_the_lowest_slot() {
     // voice is stolen regardless of slot index. Orders 5 in slots 0 and 1
     // then tie for next-oldest: the lower slot index (0) is stolen on the
     // next trigger, while slot 1 keeps its voice.
-    for slot in 0..MAX_VOICES {
-        rt.voices[slot] = Some(voice(1, 50 + slot as u64));
+    for (slot, entry) in rt.voices.iter_mut().enumerate() {
+        *entry = Some(voice(1, 50 + slot as u64));
     }
     rt.voices[0] = Some(voice(1, 5));
     rt.voices[1] = Some(voice(1, 5));
     rt.voices[7] = Some(voice(1, 4));
     rt.next_order = 20;
-    rt.trigger_rack_voice(ChannelId(2));
+    rt.trigger_rack_voice(ChannelId(2), 60, 100);
     assert_eq!(rt.voices[7].unwrap(), voice(2, 20));
     assert_eq!(
         rt.voices[6].unwrap().order,
@@ -1959,7 +1974,7 @@ fn free_slot_is_lowest_index_and_order_ties_steal_the_lowest_slot() {
         "slot 6 keeps its order-56 voice"
     );
     rt.next_order = 21;
-    rt.trigger_rack_voice(ChannelId(2));
+    rt.trigger_rack_voice(ChannelId(2), 60, 100);
     assert_eq!(rt.voices[0].unwrap(), voice(2, 21));
     assert_eq!(
         rt.voices[1].unwrap(),
@@ -1993,31 +2008,40 @@ fn empty_clip_missing_channel_and_release_overflow_are_handled_without_panics() 
     );
     rt.rack = rack;
 
-    rt.trigger_rack_voice(ChannelId(1));
+    rt.trigger_rack_voice(ChannelId(1), 60, 100);
     assert_eq!(active_voices(&rt), 0, "an empty clip starts no voice");
     assert_eq!(rt.next_order, 0);
-    rt.trigger_rack_voice(ChannelId(99));
+    rt.trigger_rack_voice(ChannelId(99), 60, 100);
     assert_eq!(active_voices(&rt), 0, "a missing channel starts no voice");
     assert_eq!(rt.next_order, 0);
 
-    rt.trigger_rack_voice(ChannelId(2));
+    rt.trigger_rack_voice(ChannelId(2), 60, 100);
     assert_eq!(active_voices(&rt), 1);
     assert_eq!(rt.next_order, 1);
     // A voice pointing at the empty clip is freed on the next sample; an
     // exhausted position and an overflowed release counter are also safe.
     rt.voices[3] = Some(Voice {
+        step: 1 << 32,
+        phase: 0,
+        velocity: 100,
         channel: ChannelId(1),
         pos: 0,
         order: 0,
         release: None,
     });
     rt.voices[4] = Some(Voice {
+        step: 1 << 32,
+        phase: 0,
+        velocity: 100,
         channel: ChannelId(2),
         pos: usize::MAX,
         order: 1,
         release: None,
     });
     rt.voices[5] = Some(Voice {
+        step: 1 << 32,
+        phase: 0,
+        velocity: 100,
         channel: ChannelId(2),
         pos: 0,
         order: 2,
@@ -2063,4 +2087,52 @@ fn rack_mix_with_legacy_voice_is_clamped_at_the_output() {
     assert_eq!(rt.cursor, Some(128));
     assert_eq!(rt.voices[0].unwrap().pos, 128);
     assert_eq!(active_voices(&rt), 1);
+}
+
+#[test]
+fn pitched_notes_change_actual_pcm_and_remain_independent_of_block_size() {
+    fn pcm(key: u8, velocity: u8, sizes: &[usize]) -> Vec<f32> {
+        let frames: Vec<_> = (0..19200)
+            .map(|i| [0.3 * (i as f32 * std::f32::consts::TAU * 220. / 48000.).sin(); 2])
+            .collect();
+        let clip = Clip {
+            frames: frames.into(),
+            rate: 48000,
+        };
+        let note = Note {
+            key,
+            velocity,
+            ..step_note(1, 0)
+        };
+        let plan = Plan::compile(&bar_pattern(vec![note]), 120., 48000).unwrap();
+        let (_ui, mut rt) = start_rack(rack_of(&[(1, clip)]), &plan);
+        render_interleaved(&mut rt, 9600, sizes, 1)
+    }
+    let base = pcm(60, 100, &[64]);
+    let low = pcm(48, 100, &[1, 64, 257, 512]);
+    let soft = pcm(60, 15, &[257]);
+    let crossings = |data: &[f32]| data.windows(2).filter(|x| x[0] <= 0. && x[1] > 0.).count();
+    assert_eq!(crossings(&base), 44);
+    assert_eq!(crossings(&low), 22);
+    assert_eq!(pcm(48, 100, &[256]), low);
+    assert!(
+        base.iter()
+            .zip(soft)
+            .all(|(&x, y)| (x * 0.15 - y).abs() < 1e-6)
+    );
+}
+
+#[test]
+fn stereo_bus_holds_peaks_until_ui_consumes_them() {
+    let (mut ui, mut rt) = pair(Arc::default());
+    ui.send(load(257)).unwrap();
+    ui.send(Command::Trigger).unwrap();
+    rt.render(&mut [0f32; 1024], 2);
+    rt.render(&mut [0f32; 1024], 2);
+    let read = |rt: &Renderer| {
+        std::array::from_fn(|i| f32::from_bits(rt.status.peaks[i].swap(0, Relaxed)))
+    };
+    assert_eq!(read(&rt), [0.75, 0.25]);
+    rt.render(&mut [0f32; 1024], 2);
+    assert_eq!(read(&rt), [0., 0.]);
 }

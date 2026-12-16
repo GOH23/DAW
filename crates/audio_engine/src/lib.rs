@@ -28,7 +28,7 @@ use cpal::{
 use render::{Command, Control, Renderer};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
 #[derive(Default)]
@@ -38,6 +38,7 @@ struct Status {
     loop_position: AtomicU64,
     failed: AtomicBool,
     xruns: AtomicUsize,
+    peaks: [AtomicU32; 2],
 }
 
 /// Owned by the GUI. Drop the stream before the queues.
@@ -197,6 +198,12 @@ impl AudioEngine {
 
     pub fn failed(&self) -> bool {
         self.status.failed.load(Relaxed)
+    }
+
+    /// Stereo bus peaks since the last UI update. The two independent peak
+    /// holds are approximate across a simultaneous render and meter refresh.
+    pub fn take_peaks(&self) -> [f32; 2] {
+        std::array::from_fn(|i| f32::from_bits(self.status.peaks[i].swap(0, Relaxed)))
     }
 
     pub fn xruns(&self) -> usize {

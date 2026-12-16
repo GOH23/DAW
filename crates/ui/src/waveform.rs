@@ -25,55 +25,86 @@ impl Waveform {
     }
 }
 
-/// Draw the waveform strip. The caller sizes it from the remaining window
-/// height so several Channel Rack rows fit; 56 px is the floor at 990x620.
-pub fn draw(ui: &mut Ui, wave: Option<&Waveform>, position: usize, height: f32) {
-    let size = vec2(ui.available_width(), height.max(56.));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 8, Color32::from_rgb(14, 17, 24));
-    let mut plot = rect.shrink(14.);
-    plot.min.y += 22.;
-    let mid = plot.center().y;
-    for i in 0..=8 {
-        let x = plot.left() + plot.width() * i as f32 / 8.;
-        painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], (1., PANEL));
-        if let Some(w) = wave
-            && i % 2 == 0
-        {
-            let align = match i {
-                0 => Align2::LEFT_TOP,
-                8 => Align2::RIGHT_TOP,
-                _ => Align2::CENTER_TOP,
-            };
-            painter.text(
-                pos2(x, rect.top() + 9.),
-                align,
-                format!("{:.2} s", w.duration * i as f32 / 8.),
-                FontId::monospace(12.),
+pub fn draw(ui: &mut Ui, wave: Option<&Waveform>, position: usize, height: f32, name: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, 7, PANEL);
+    let muted = FontId::monospace(11.);
+    let title = p.with_clip_rect(eframe::egui::Rect::from_min_max(
+        r.min,
+        r.right_bottom() - vec2(180., 0.),
+    ));
+    title.text(
+        r.left_top() + vec2(14., 17.),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(16.),
+        super::INK,
+    );
+    let Some(w) = wave else { return };
+    p.text(
+        r.right_top() + vec2(-14., 17.),
+        Align2::RIGHT_CENTER,
+        format!("WAV    /    {:.3} s", w.duration),
+        muted.clone(),
+        MUTED,
+    );
+    let mut plot = r.shrink2(vec2(12., 8.));
+    plot.min.y += 25.;
+    p.rect_filled(plot, 4, Color32::from_rgb(15, 20, 27));
+    for i in 0..=32 {
+        let x = plot.left() + plot.width() * i as f32 / 32.;
+        let strong = i % 4 == 0;
+        p.line_segment(
+            [
+                pos2(x, plot.top()),
+                pos2(
+                    x,
+                    if strong {
+                        plot.bottom()
+                    } else {
+                        plot.top() + 4.
+                    },
+                ),
+            ],
+            (
+                1.,
+                if strong {
+                    super::design::EDGE
+                } else {
+                    MUTED.gamma_multiply(0.5)
+                },
+            ),
+        );
+        if i % 8 == 0 && i != 32 {
+            p.text(
+                pos2(x + 5., plot.top() + 3.),
+                Align2::LEFT_TOP,
+                format!("{:.2}", w.duration * i as f32 / 32.),
+                muted.clone(),
                 MUTED,
             );
         }
     }
-    painter.line_segment([plot.left_center(), plot.right_center()], (1., PANEL));
-    let Some(w) = wave else { return };
+    plot.min.y += 13.;
     let cursor = plot.left() + plot.width() * (position as f32 / w.frames as f32).min(1.);
-    let bars = (plot.width() / 3.) as usize;
+    let mid = plot.center().y;
+    let bars = (plot.width() / 1.6) as usize;
     for i in 0..bars {
-        let start = i * w.peaks.len() / bars;
-        let end = ((i + 1) * w.peaks.len() / bars).max(start + 1);
-        let peak = w.peaks[start..end].iter().copied().fold(0., f32::max);
-        let h = (plot.height() * 0.5 * peak).max(0.7);
+        let j = i * w.peaks.len() / bars;
+        let k = ((i + 1) * w.peaks.len() / bars).max(j + 1);
+        let peak = w.peaks[j..k].iter().copied().fold(0., f32::max);
+        let amp = (plot.height() * 0.49 * peak.sqrt()).max(0.65);
         let x = plot.left() + (i as f32 + 0.5) * plot.width() / bars as f32;
-        let color = if x < cursor {
-            Color32::from_rgb(60, 120, 114)
-        } else {
-            MINT
-        };
-        painter.line_segment([pos2(x, mid - h), pos2(x, mid + h)], (2., color));
+        let color = if x < cursor { MUTED } else { MINT };
+        p.line_segment([pos2(x, mid - amp), pos2(x, mid)], (1.3, color));
+        p.line_segment(
+            [pos2(x, mid), pos2(x, mid + amp)],
+            (1.3, color.gamma_multiply(0.72)),
+        );
     }
-    painter.line_segment(
-        [pos2(cursor, plot.top()), pos2(cursor, plot.bottom())],
-        (2., Color32::from_rgb(255, 170, 97)),
+    p.line_segment(
+        [pos2(cursor, plot.top() - 12.), pos2(cursor, plot.bottom())],
+        (1.5, super::ACCENT),
     );
 }

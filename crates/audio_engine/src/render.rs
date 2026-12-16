@@ -80,6 +80,10 @@ struct Voice {
     channel: ChannelId,
     /// Next sample frame to read from that clip.
     pos: usize,
+    // Source step in unsigned Q32.32, fractional phase, and MIDI velocity.
+    step: u64,
+    phase: u32,
+    velocity: u8,
     /// Trigger order assigned when the voice started. Older voices have
     /// smaller values and are stolen first when every slot is active.
     order: u64,
@@ -111,6 +115,8 @@ pub(super) struct Renderer {
     voices: [Option<Voice>; MAX_VOICES],
     /// Next trigger order handed to a newly started rack voice.
     next_order: u64,
+    pitch_steps: [u64; 128],
+    peaks: Frame,
 }
 
 pub(super) fn pair(status: Arc<Status>) -> (Control, Renderer) {
@@ -143,6 +149,10 @@ pub(super) fn pair(status: Arc<Status>) -> (Control, Renderer) {
             rack: Rack::new(),
             voices: [None; MAX_VOICES],
             next_order: 0,
+            peaks: [0.; 2],
+            pitch_steps: std::array::from_fn(|key| {
+                (2f64.powf((key as f64 - 60.) / 12.) * 4294967296.).round() as u64
+            }),
         },
     )
 }
@@ -214,7 +224,7 @@ impl Renderer {
     /// - Two `NoteOn`s of the same channel on one frame each start a voice;
     ///   distinct channels on one frame start together. At most one voice is
     ///   started per `NoteOn`.
-    fn trigger_rack_voice(&mut self, channel: ChannelId) {
+    fn trigger_rack_voice(&mut self, channel: ChannelId, key: u8, velocity: u8) {
         let Some(clip) = self.rack.get(channel) else {
             return;
         };
@@ -226,6 +236,9 @@ impl Renderer {
         let voice = Voice {
             channel,
             pos: 0,
+            step: self.pitch_steps[key.min(127) as usize],
+            phase: 0,
+            velocity,
             order,
             release: None,
         };
@@ -291,11 +304,16 @@ impl Renderer {
                 None => 1.0,
                 Some(played) => (FADE - played.min(FADE)) as f32 / FADE as f32,
             };
-            let gain = natural * release;
-            let sample = clip.frames[voice.pos];
-            frame[0] += sample[0] * gain;
-            frame[1] += sample[1] * gain;
-            voice.pos += 1;
+            let gain = natural * release * (voice.velocity as f32 / 100.);
+            let a = clip.frames[voice.pos];
+            let b = clip.frames[(voice.pos + 1).min(len - 1)];
+            let f = voice.phase as f32 / 4294967296.;
+            for ch in 0..2 {
+                frame[ch] += (a[ch] + f * (b[ch] - a[ch])) * gain;
+            }
+            let next = voice.step + u64::from(voice.phase);
+            voice.pos += (next >> 32) as usize;
+            voice.phase = next as u32;
             let mut finished = voice.pos >= len;
             if let Some(played) = voice.release.as_mut() {
                 *played = played.saturating_add(1);
@@ -442,6 +460,8 @@ impl Renderer {
             .take(last.saturating_sub(first))
         {
             let [l, r] = self.next_frame();
+            self.peaks[0] = self.peaks[0].max(l.abs());
+            self.peaks[1] = self.peaks[1].max(r.abs());
             if frame.len() == 1 {
                 frame[0] = T::from_sample((l + r) * 0.5);
             } else {
@@ -526,8 +546,13 @@ impl Renderer {
                     // One voice per NoteOn, including two NoteOns of the same
                     // channel on this frame; distinct channels start together.
                     while event_index < events.len() && events[event_index].frame == trigger_frame {
-                        if matches!(&events[event_index].event.message, Message::NoteOn { .. }) {
-                            self.trigger_rack_voice(events[event_index].event.channel);
+                        if let Message::NoteOn { key, velocity } = events[event_index].event.message
+                        {
+                            self.trigger_rack_voice(
+                                events[event_index].event.channel,
+                                key,
+                                velocity,
+                            );
                         }
                         event_index += 1;
                     }
@@ -558,6 +583,13 @@ impl Renderer {
     }
 
     fn publish_status(&self) {
+        // One writer, no retry loop on the realtime thread. Concurrent UI
+        // resets may retain the last peak for one additional refresh.
+        for (hold, peak) in self.status.peaks.iter().zip(self.peaks) {
+            if peak > f32::from_bits(hold.load(Relaxed)) {
+                hold.store(peak.to_bits(), Relaxed);
+            }
+        }
         self.status
             .position
             .store(self.cursor.unwrap_or(0), Relaxed);
@@ -575,6 +607,7 @@ impl Renderer {
 
     // CPAL provides complete interleaved frames. Extra device channels stay silent.
     pub fn render<T: Sample + FromSample<f32>>(&mut self, output: &mut [T], channels: usize) {
+        self.peaks = [0.; 2];
         self.apply_commands();
         if channels == 0 {
             self.publish_status();

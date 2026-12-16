@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/native_audio",
     "crates/audio_engine",
     "crates/ui",
     "crates/project_model",

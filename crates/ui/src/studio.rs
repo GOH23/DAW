@@ -1,4 +1,12 @@
-use super::{BG, INK, MINT, MUTED, Sampler, agents::Agents, flash::FlashPanel};
+use super::{
+    INK, MINT, MUTED, Sampler,
+    agents::Agents,
+    design::{self, PALETTE, SIDE},
+    factory,
+    flash::FlashPanel,
+    models::Models,
+    tab_button,
+};
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, RichText, Ui};
 use serde_json::{Value, json};
@@ -9,15 +17,21 @@ pub struct Studio {
     sampler: Sampler,
     flash: FlashPanel,
     agents: Agents,
-    show_agents: bool,
+    pane: usize,
+    models: Models,
+    left: bool,
+    right: bool,
+    search: String,
     remote: Option<Remote>,
     library: Vec<String>,
     notice: Option<String>,
 }
 
 impl Studio {
-    pub fn new(source: Option<PathBuf>, control: bool) -> Self {
+    pub fn new(source: Option<PathBuf>, control: bool, single: bool) -> Self {
         let mut sampler = Sampler {
+            starter: !single && source.is_none(),
+            meters: [-60.; 2],
             source,
             ..Default::default()
         };
@@ -26,7 +40,11 @@ impl Studio {
             sampler,
             flash: FlashPanel::default(),
             agents: Agents::default(),
-            show_agents: false,
+            pane: 0,
+            models: Models::default(),
+            left: true,
+            right: true,
+            search: String::new(),
             remote: None,
             library: Vec::new(),
             notice: None,
@@ -78,10 +96,12 @@ impl Studio {
                     // possibly before the first callback publishes loop_position.
                     "rack": {
                         "channels": s.rack.len(),
+                        "enabled_steps": s.rack.enabled_steps(),
                         "active": s.rack.is_active(),
                         "bpm": s.rack.bpm(),
                     },
                     "flash":self.flash.status(),
+                    "native":self.models.status(),
                 }));
             }
             Command::Clips => {
@@ -117,6 +137,31 @@ impl Studio {
                     s.rack.stop_without_command();
                 }
             }
+            Command::NativeRender(request) => {
+                let input = match request.clip {
+                    Some(name) => {
+                        let path = studio_control::home()?.join("audio").join(&name);
+                        ensure!(
+                            self.library.contains(&name) && path.symlink_metadata()?.is_file(),
+                            "Укажите имя WAV из daw_clips"
+                        );
+                        Some(path)
+                    }
+                    None => None,
+                };
+                self.models.render_remote(native_audio::Request {
+                    id: request.model,
+                    input,
+                    prompt: request.prompt.unwrap_or_default(),
+                    lyrics: request.lyrics.unwrap_or_default(),
+                    seed: request.seed.unwrap_or(7),
+                    seconds: request.seconds.unwrap_or(10),
+                    bpm: s.rack.bpm(),
+                    cpu: self.models.cpu(),
+                })?;
+                self.notice = Some("Локальная генерация · Студия ИИ · Модели".into());
+            }
+            Command::NativeCancel => self.models.cancel_render()?,
             Command::Check => self.flash.submit(None, false)?,
             Command::Generate(req) => self.flash.submit(Some(req), false)?,
             Command::Cancel => self.flash.cancel()?,
@@ -139,6 +184,12 @@ impl Studio {
                     Some("Новый WAV в библиотеке. Выберите его для прослушивания.".into());
             }
         }
+        if let Some(result) = self.models.poll() {
+            if result.is_ok() {
+                self.refresh();
+            }
+            self.notice = Some(result.unwrap_or_else(|e| e));
+        }
         self.agents.poll();
         for _ in 0..8 {
             let Some(call) = self.remote.as_mut().and_then(|r| r.inbox.try_recv().ok()) else {
@@ -152,77 +203,184 @@ impl Studio {
     }
 
     fn assistant(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing = egui::vec2(9., 10.);
+        ui.spacing_mut().item_spacing = egui::vec2(6., 10.);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.show_agents, false, "  ACE Music  ");
-            ui.selectable_value(&mut self.show_agents, true, "  MCP / CLI  ");
+            ui.label(RichText::new("Студия ИИ").size(18.).strong().color(INK));
             if self.remote.is_some() {
-                ui.label(RichText::new("Включено").small().color(MINT));
+                ui.colored_label(MINT, "MCP включён");
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            let w = (ui.available_width() - 6.) / 3.;
+            for (i, title) in ["Модели", "ACE API", "MCP / CLI"].iter().enumerate() {
+                if ui.add(tab_button(title, w, self.pane == i)).clicked() {
+                    self.pane = i;
+                }
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical().id_salt(self.show_agents).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            if !self.show_agents {
-                self.flash.show(ui);
-                return;
-            }
-            let mut enabled = self.remote.is_some();
-            if ui.checkbox(&mut enabled, "Разрешить управление DAW").changed() {
-                if enabled { self.enable(); } else { self.remote = None; }
-            }
-            ui.label(RichText::new("Локальные клиенты получат доступ к воспроизведению, библиотеке и генерации.").color(MUTED));
-            self.agents.show(ui, self.remote.is_some());
-        });
+        egui::ScrollArea::vertical()
+            .id_salt(("ai", self.pane))
+            .auto_shrink([false,false])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(7.,10.);
+                match self.pane {
+                    0 => self.models.show(ui, &mut self.sampler),
+                    1 => self.flash.show(ui),
+                    _ => {
+                        let mut enabled = self.remote.is_some();
+                        if ui.checkbox(&mut enabled, "Разрешить управление DAW").changed() {
+                            if enabled {
+                                self.enable();
+                            } else {
+                                self.remote = None;
+                            }
+                        }
+                        let hint = "Локальные клиенты получат доступ к воспроизведению, библиотеке и генерации.";
+                        ui.colored_label(MUTED, hint);
+                        self.agents.show(ui, self.remote.is_some());
+                    }
+                }
+            });
     }
 
     fn clips(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing = egui::vec2(6., 9.);
+        ui.label(RichText::new("Библиотека").size(18.).strong().color(INK));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text("Поиск по WAV…")
+                .desired_width(f32::INFINITY)
+                .margin(egui::Margin::symmetric(8, 7)),
+        );
+        ui.separator();
+        let query = self.search.to_lowercase();
+        let mut load = None;
+        egui::ScrollArea::vertical()
+            .id_salt("library")
+            .max_height((ui.available_height() - 44.).max(60.))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.;
+                design::badge(ui, "НАБОР СТУДИИ");
+                let current = self.sampler.source.as_ref();
+                if "orbit.wav".contains(&query)
+                    && design::sound_row(ui, "Orbit.wav", current.is_none(), MINT)
+                {
+                    load = Some(None);
+                }
+                for (i, (name, _)) in factory::SOUNDS.iter().enumerate() {
+                    let matching = current
+                        .and_then(|p| p.file_stem())
+                        .is_some_and(|s| s == *name);
+                    if format!("{name}.wav").to_lowercase().contains(&query)
+                        && design::sound_row(ui, name, matching, PALETTE[i])
+                    {
+                        match factory::sample(i) {
+                            Ok(p) => load = Some(Some(p)),
+                            Err(e) => self.notice = Some(e.to_string()),
+                        }
+                    }
+                }
+                ui.add_space(12.);
+                ui.separator();
+                ui.add_space(8.);
+                design::badge(ui, &format!("МОИ ФАЙЛЫ    {}", self.library.len()));
+                if self.library.is_empty() {
+                    ui.add_space(5.);
+                    ui.label(
+                        RichText::new("Здесь появятся рендеры и ваши WAV.")
+                            .size(12.)
+                            .color(MUTED),
+                    );
+                }
+                for name in &self.library {
+                    if !name.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    let active = current
+                        .and_then(|p| p.file_name())
+                        .is_some_and(|n| n == name.as_str());
+                    if design::sound_row(ui, name, active, PALETTE[3])
+                        && let Ok(home) = studio_control::home()
+                    {
+                        load = Some(Some(home.join("audio").join(name)));
+                    }
+                }
+            });
+        if let Some(path) = load
+            && self.sampler.loading.is_none()
+        {
+            if self.sampler.engine.as_ref().is_some_and(|e| !e.failed()) {
+                self.sampler.load(path);
+                self.notice = None;
+            } else {
+                self.notice = Some("Подключите аудиовыход".to_owned());
+            }
+        }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Библиотека WAV").color(INK).size(18.));
             if ui.button("Обновить").clicked() {
                 self.refresh();
             }
             if ui
-                .button("Путь к папке")
-                .on_hover_text("Скопировать путь")
+                .button("Путь")
+                .on_hover_text("Скопировать путь к библиотеке WAV")
                 .clicked()
                 && let Ok(dir) = studio_control::home()
             {
                 ui.ctx().copy_text(dir.join("audio").display().to_string());
             }
-            if ui.button("Демо").clicked() && self.sampler.loading.is_none() {
-                self.sampler.load(None);
-            }
         });
-        if let Some(message) = &self.notice {
-            ui.colored_label(MUTED, message);
-        }
-        if self.library.is_empty() {
-            ui.colored_label(
-                MUTED,
-                "Здесь появятся треки ACE Music. Выберите трек, чтобы загрузить его в семплер.",
-            );
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for name in &self.library {
-                let active = self
-                    .sampler
-                    .source
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .is_some_and(|n| n == name.as_str());
-                if ui.selectable_label(active, name).clicked()
-                    && let Ok(dir) = studio_control::home()
-                    && self.sampler.loading.is_none()
-                {
-                    self.sampler.load(Some(dir.join("audio").join(name)));
-                    self.notice = None;
-                }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            let device = self.sampler.engine.as_ref().filter(|e| !e.failed());
+            let (used, total) = self.sampler.rack.insert_usage();
+            if let Some(e) = device {
+                ui.label(
+                    RichText::new(format!(
+                        "{} Гц    /    {} кан.    /    XRUN {}",
+                        e.sample_rate(),
+                        e.channels(),
+                        e.xruns()
+                    ))
+                    .size(12.)
+                    .color(MINT),
+                );
+            } else {
+                ui.colored_label(super::ACCENT, "Нет вывода");
+            }
+            ui.separator();
+            if let Some(msg) = self.sampler.error.as_ref().or(self.notice.as_ref()) {
+                let color = if self.sampler.error.is_some() {
+                    egui::Color32::LIGHT_RED
+                } else {
+                    INK
+                };
+                ui.add(egui::Label::new(RichText::new(msg).color(color).size(12.)).truncate())
+                    .on_hover_text(msg);
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Пробел   Семпл      Esc   Стоп      Ctrl+Z   Отмена      Ctrl+Y   Повтор",
+                    )
+                    .color(MUTED)
+                    .size(12.),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Insert   {used} / {total}"))
+                            .size(12.)
+                            .color(MUTED),
+                    );
+                });
             }
         });
     }
 }
-
 impl eframe::App for Studio {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.update();
@@ -230,23 +388,39 @@ impl eframe::App for Studio {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        egui::Panel::right("ai")
-            .default_size(376.)
-            .size_range(336.0..=(ui.available_width() - 638.).max(336.))
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(29, 34, 43))
-                    .inner_margin(18),
-            )
-            .show(ui, |ui| self.assistant(ui));
-        // A shorter library than R2 gives the Channel Rack rows enough room at
-        // 1110x720 and keeps the hint unclipped at the 990x620 minimum; the
-        // panel stays resizable.
-        egui::Panel::bottom("library")
-            .default_size(140.)
-            .size_range(112.0..=(ui.available_height() - 388.).max(112.))
-            .frame(egui::Frame::new().fill(BG).inner_margin(22))
-            .show(ui, |ui| self.clips(ui));
+        let wide = ui.available_width() >= 1180.;
+        let strip = || {
+            egui::Frame::new()
+                .fill(SIDE)
+                .inner_margin(egui::Margin::symmetric(16, 0))
+        };
+        egui::Panel::top("transport")
+            .exact_size(62.)
+            .resizable(false)
+            .frame(strip())
+            .show(ui, |ui| {
+                design::bar(ui, &mut self.sampler, &mut self.left, &mut self.right)
+            });
+        egui::Panel::bottom("status")
+            .exact_size(32.)
+            .resizable(false)
+            .frame(strip())
+            .show(ui, |ui| self.status_bar(ui));
+        if self.left && (wide || !self.right) {
+            egui::Panel::left("samples")
+                .exact_size(196.)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(SIDE).inner_margin(13))
+                .show(ui, |ui| self.clips(ui));
+        }
+        if self.right {
+            let max = (ui.available_width() - 630.).max(318.);
+            egui::Panel::right("ai")
+                .default_size(338.)
+                .size_range(318.0..=max)
+                .frame(egui::Frame::new().fill(SIDE).inner_margin(15))
+                .show(ui, |ui| self.assistant(ui));
+        }
         self.sampler.show(ui);
     }
 }

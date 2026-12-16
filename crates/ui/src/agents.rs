@@ -62,7 +62,7 @@ impl Agents {
                 handle.abort();
                 self.job = None;
                 self.result =
-                    "Запрос прерван. Запущенную генерацию можно остановить на вкладке ACE Music."
+                    "Запрос прерван. Остановить генерацию можно на вкладке «Модели» или «ACE API»."
                         .into();
             }
         } else if ui

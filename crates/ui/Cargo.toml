@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+native_audio = { path = "../native_audio" }
 audio_engine.workspace = true
 project_model.workspace = true
 midi_utils = { path = "../midi_utils" }

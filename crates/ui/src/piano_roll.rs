@@ -405,11 +405,18 @@ fn header(
     title: &str,
 ) {
     ui.horizontal(|ui| {
-        ui.add(egui::Label::new(RichText::new(title).strong().size(15.).color(INK)).truncate())
-            .on_hover_text(
-                "Piano Roll выбранного канала. Сетка 1/16 (240 тиков) × 16 колонок, \
-                 диапазон всех MIDI-клавиш 0–127; прокрутка колесом мыши по вертикали.",
-            );
+        ui.allocate_ui_with_layout(
+            vec2((ui.available_width() - 324.).max(90.), 30.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(title).strong().size(15.).color(INK)).truncate(),
+                )
+                .on_hover_text(format!(
+                    "{title}\nСетка 1/16 · MIDI 0–127 · прокрутка колесом мыши"
+                ));
+            },
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let open = rack.piano().import_open();
             let import = ui
@@ -538,6 +545,8 @@ fn info_row(
     }
 }
 
+const ABC_EXAMPLE: &str = "X:1\nM:4/4\nL:1/8\nK:C\n\"C\"[CEG]2 z2 c/2 c3/2 G2 |";
+
 fn import_editor(
     ui: &mut Ui,
     rack: &mut ChannelRack,
@@ -553,7 +562,7 @@ fn import_editor(
             .code_editor()
             .desired_rows(4)
             .desired_width(f32::INFINITY)
-            .hint_text("X:1  M:4/4  L:1/8  K:C  \"C\"[CEG]2 z2 c/2 c3/2 G2 |"),
+            .hint_text(ABC_EXAMPLE),
     );
     let mut apply_clicked = false;
     let mut close_clicked = false;
@@ -611,7 +620,17 @@ fn grid(
 ) {
     // Header + info row above and the 18 px footer below are already reserved.
     let grid_height = (ui.available_height() - 24.0).max(48.0);
-    ScrollArea::vertical()
+    // Keep the pitch in the middle of the viewport when the rack opens or
+    // the window changes height. Preserve manual scrolling between frames.
+    let viewport = egui::Id::unique("piano_viewport");
+    let previous = ui.data(|d| d.get_temp::<(f32, f32)>(viewport));
+    let mut area = ScrollArea::vertical();
+    if let Some((height, offset)) = previous
+        && (height - grid_height).abs() >= 0.5
+    {
+        area = area.vertical_scroll_offset((offset + (height - grid_height) * 0.5).max(0.));
+    }
+    let output = area
         .id_salt("piano_roll_grid")
         .max_height(grid_height)
         .auto_shrink([false, false])
@@ -624,10 +643,11 @@ fn grid(
         .show(ui, |ui| {
             grid_contents(ui, rack, transport, error, current_step);
         });
+    ui.data_mut(|d| d.insert_temp(viewport, (grid_height, output.state.clamped_offset().y)));
     footer(
         ui,
         rack,
-        "Тяните ноту — перенос; правый край — длина; клик по пустой клетке — новая нота; Esc — отменить",
+        "Тяните ноту для переноса     ·     Правый край меняет длину     ·     Esc отменяет перенос",
         error.is_some(),
     );
 }
@@ -662,7 +682,7 @@ fn grid_contents(
     current_step: Option<usize>,
 ) {
     let content_width = (ui.available_width() - 12.0).max(260.0);
-    let column_width = ((content_width - KEY_LABEL_WIDTH) / GRID_COLUMNS as f32).clamp(20.0, 40.0);
+    let column_width = ((content_width - KEY_LABEL_WIDTH) / GRID_COLUMNS as f32).max(20.0);
     let content_height = KEY_ROWS as f32 * ROW_HEIGHT;
     let (content_rect, response) =
         ui.allocate_exact_size(vec2(content_width, content_height), Sense::click_and_drag());
@@ -805,7 +825,12 @@ fn grid_contents(
                         .map(|(_, note)| note.key)
                 })
             })
-            .or_else(|| notes.first().map(|(_, note)| note.key))
+            .or_else(|| {
+                let pitches = notes.iter().map(|(_, note)| note.key);
+                let low = pitches.clone().min()?;
+                let high = pitches.max()?;
+                Some(low + (high - low) / 2)
+            })
             .unwrap_or(60);
         let row = (HIGH_KEY.saturating_sub(key)) as f32;
         let target = Rect::from_min_size(
@@ -955,6 +980,14 @@ mod tests {
             key,
             velocity,
         }
+    }
+
+    #[test]
+    fn import_example_is_a_valid_one_bar_score() {
+        let pattern = midi_utils::abc_to_pattern(ABC_EXAMPLE, ChannelId(1)).unwrap();
+        assert_eq!(pattern.length, BAR_TICKS);
+        assert_eq!(pattern.notes.len(), 6);
+        assert_eq!(pattern.chords, [(0, "C".to_string())]);
     }
 
     #[test]
