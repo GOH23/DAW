@@ -72,6 +72,15 @@ impl Studio {
                     "loading": s.loading.is_some(), "error":s.error,
                     "clip":s.wave.as_ref().map(|_| s.source.as_ref().and_then(|p| p.file_name())
                         .and_then(|n| n.to_str()).unwrap_or("Orbit.wav")),
+                    // R3 summary only: the existing `audio` fields keep their
+                    // engine meaning; `rack` is the studio-side Channel Rack
+                    // intent. `active` is set once start_loop is accepted,
+                    // possibly before the first callback publishes loop_position.
+                    "rack": {
+                        "channels": s.rack.len(),
+                        "active": s.rack.is_active(),
+                        "bpm": s.rack.bpm(),
+                    },
                     "flash":self.flash.status(),
                 }));
             }
@@ -101,9 +110,11 @@ impl Studio {
                     out.trigger()?;
                 } else {
                     out.stop()?;
-                    // Global Stop (MCP/CLI) also stops the loop in the engine;
-                    // mirror that in the sequencer state shown by the window.
-                    s.sequencer.stop_without_command();
+                    // Global Stop (MCP/CLI) stops every voice and the loop in
+                    // the engine. Mirror that in the Channel Rack's local
+                    // running flag only after the command was accepted; a
+                    // refused stop leaves the rack marked active.
+                    s.rack.stop_without_command();
                 }
             }
             Command::Check => self.flash.submit(None, false)?,
@@ -118,14 +129,10 @@ impl Studio {
         if let Some(path) = self.flash.poll() {
             self.refresh();
             // Never interrupt a playing or currently loading clip for an AI
-            // result. A locally active loop matters while its start command is
-            // still waiting for the first callback to publish `loop_position`.
-            if self.sampler.loading.is_none()
-                && !self.sampler.sequencer.is_active()
-                && self.sampler.engine.as_ref().is_some_and(|e| {
-                    !e.failed() && e.position() == 0 && e.loop_position().is_none()
-                })
-            {
+            // result. The helper also blocks while the Channel Rack loop is
+            // locally active and its start command is still waiting for the
+            // first callback to publish `loop_position` (R2 lead fix).
+            if self.sampler.can_autoload_generated() {
                 self.sampler.load(Some(path));
             } else {
                 self.notice =
@@ -232,8 +239,11 @@ impl eframe::App for Studio {
                     .inner_margin(18),
             )
             .show(ui, |ui| self.assistant(ui));
+        // A shorter library than R2 gives the Channel Rack rows enough room at
+        // 1110x720 and keeps the hint unclipped at the 990x620 minimum; the
+        // panel stays resizable.
         egui::Panel::bottom("library")
-            .default_size(185.)
+            .default_size(140.)
             .size_range(112.0..=(ui.available_height() - 388.).max(112.))
             .frame(egui::Frame::new().fill(BG).inner_margin(22))
             .show(ui, |ui| self.clips(ui));

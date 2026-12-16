@@ -2,6 +2,7 @@
 
 mod agents;
 mod flash;
+mod rack;
 mod sequencer;
 mod studio;
 mod waveform;
@@ -11,10 +12,12 @@ use studio_control::Profile;
 
 use audio_engine::{AudioEngine, Clip, decode_wav, load_wav};
 use eframe::egui::{self, Align, Button, Color32, Key, Layout, RichText, Ui, pos2, vec2};
-use sequencer::{STEP_COUNT, STEP_TICKS, Sequencer};
+use project_model::ChannelId;
+use rack::{ChannelRack, may_autoload_generated};
+use sequencer::{STEP_COUNT, step_at};
 use std::{
     io::Cursor,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Duration,
 };
@@ -27,6 +30,9 @@ const MINT: Color32 = Color32::from_rgb(91, 226, 189);
 const PANEL: Color32 = Color32::from_rgb(48, 55, 69);
 const BUTTON_OFF: Color32 = Color32::from_rgb(36, 42, 54);
 const ACCENT: Color32 = Color32::from_rgb(255, 170, 97);
+/// Filled state of an assigned insert button: a muted mint that stays readable
+/// against the mint text.
+const INSERT_ON: Color32 = Color32::from_rgb(35, 70, 63);
 
 #[derive(Parser)]
 #[command(name = "daw", about = "Rust DAW · ACE Music V1 Flash · MCP")]
@@ -91,7 +97,13 @@ struct Prepared {
 #[derive(Default)]
 struct Sampler {
     engine: Option<AudioEngine>,
-    sequencer: Sequencer,
+    /// Channel Rack: project channels, their step rows and the local loop flag.
+    rack: ChannelRack,
+    /// Cheap shared handle to the currently loaded WAV. The add-channel button
+    /// clones it into a new row (the legacy engine clip and the waveform were
+    /// built from the same buffer); cleared on reconnect together with the
+    /// rack so a clip at the old device rate can never become a row.
+    current_clip: Option<Clip>,
     source: Option<PathBuf>,
     wave: Option<Waveform>,
     loading: Option<Receiver<Result<Prepared, String>>>,
@@ -100,7 +112,13 @@ struct Sampler {
 
 impl Sampler {
     fn connect(&mut self) {
-        self.sequencer.stop_without_command();
+        // A reconnect may pick a device with another sample rate. Start a fresh
+        // rack/project instead of installing rows decoded for the old rate; the
+        // current WAV is reloaded below and becomes the first channel again
+        // with the R2 default steps once it finishes loading. The old engine
+        // (and its private rack) is dropped here on the control thread.
+        self.rack = ChannelRack::default();
+        self.current_clip = None;
         self.engine = None;
         self.wave = None;
         self.loading = None;
@@ -144,23 +162,64 @@ impl Sampler {
         engine.collect_retired();
         if engine.failed() {
             self.error = Some("Потеряно соединение с аудиоустройством".into());
-            self.sequencer.stop_without_command();
+            // A failed device cannot keep playing its rack loop; clear only the
+            // local flag. Reconnect rebuilds a fresh rack for the new rate.
+            self.rack.stop_without_command();
             return;
         }
         let Some(rx) = &self.loading else { return };
-        match rx.try_recv() {
+        let received = match rx.try_recv() {
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => self.error = Some("Загрузка прервана".into()),
-            Ok(Err(err)) => self.error = Some(err),
-            Ok(Ok(prepared)) => match engine.install(prepared.clip) {
-                Ok(()) => {
-                    self.source = prepared.source;
-                    self.wave = Some(prepared.wave);
-                }
-                Err(err) => self.error = Some(err.to_string()),
-            },
-        }
+            Err(TryRecvError::Disconnected) => Err("Загрузка прервана".to_string()),
+            Ok(result) => result,
+        };
         self.loading = None;
+        match received {
+            Ok(prepared) => self.accept_loaded(prepared),
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    /// Install a finished decode as the current/manual WAV (legacy clip) and,
+    /// when the rack is still empty, as its first channel with the R2 default
+    /// steps. Additional channels are added explicitly with the add button.
+    fn accept_loaded(&mut self, prepared: Prepared) {
+        let Prepared { source, wave, clip } = prepared;
+        let Some(engine) = self.engine.as_mut() else {
+            self.error = Some("Нет аудиовыхода".into());
+            return;
+        };
+        // Clone is cheap (shared PCM); the legacy install consumes one handle
+        // and the current handle/row keep the buffer alive for the rack.
+        if let Err(err) = engine.install(clip.clone()) {
+            self.error = Some(err.to_string());
+            return;
+        }
+        self.source = source;
+        self.wave = Some(wave);
+        self.current_clip = Some(clip.clone());
+        self.error = None;
+        if self.rack.is_empty() && !self.rack.is_active() {
+            let label = wav_label(self.source.as_deref());
+            if let Err(err) = self.rack.add_default_channel(label, clip, &mut self.engine) {
+                self.error = Some(err);
+            }
+        }
+    }
+
+    /// Whether a finished ACE generation may be auto-loaded into the sampler.
+    /// A locally active Channel Rack loop suppresses it even before the engine
+    /// publishes `loop_position`; ordinary loading, a manual voice or failed
+    /// output also suppress it.
+    fn can_autoload_generated(&self) -> bool {
+        let engine = self.engine.as_ref();
+        may_autoload_generated(
+            self.loading.is_some(),
+            self.rack.is_active(),
+            engine.is_some_and(|engine| !engine.failed()),
+            engine.map_or(0, AudioEngine::position),
+            engine.and_then(AudioEngine::loop_position),
+        )
     }
 
     fn header(&mut self, ui: &mut Ui) {
@@ -194,6 +253,9 @@ impl Sampler {
         });
     }
 
+    /// Manual sampler transport (Play / Stop / Space / Esc), unchanged from R2.
+    /// Play/Trigger never stops the rack loop; Stop and Esc send the engine's
+    /// global `Stop` and only clear the rack's local flag after it is accepted.
     fn controls(&mut self, ui: &mut Ui, active: bool) {
         let Some(engine) = &mut self.engine else {
             return;
@@ -265,66 +327,77 @@ impl Sampler {
             let ok = result.is_ok();
             self.error = result.err().map(|err| err.to_string());
             if ok && halting {
-                // Global Stop/Esc silences the loop too (Command::Stop in the
-                // engine); the sequencer only mirrors that locally.
-                self.sequencer.stop_without_command();
+                // Global Stop/Esc silences every voice and the loop in the
+                // engine; clear the rack's local running flag only on success.
+                self.rack.stop_without_command();
             }
         }
     }
-}
 
-impl Sampler {
-    fn toggle_step(&mut self, index: usize) {
-        let rate = self
-            .engine
-            .as_ref()
-            .map_or(48_000, |engine| engine.sample_rate());
-        let result = self.sequencer.toggle_step(index, &mut self.engine, rate);
+    fn toggle_step(&mut self, channel: ChannelId, index: usize) {
+        let result = self.rack.toggle_step(channel, index, &mut self.engine);
         self.error = result.err();
     }
 
     fn set_bpm(&mut self, bpm: f64) {
-        let rate = self
-            .engine
-            .as_ref()
-            .map_or(48_000, |engine| engine.sample_rate());
-        let result = self.sequencer.set_bpm(bpm, &mut self.engine, rate);
+        let result = self.rack.set_bpm(bpm, &mut self.engine);
         self.error = result.err();
     }
 
     fn start_loop(&mut self) {
-        let Some(rate) = self
-            .engine
-            .as_ref()
-            .filter(|engine| !engine.failed())
-            .map(|engine| engine.sample_rate())
-        else {
-            self.error = Some("Нет аудиовыхода".into());
-            return;
-        };
-        if self.wave.is_none() {
-            self.error = Some("Семпл не загружен".into());
-            return;
-        }
-        let result = self.sequencer.start(&mut self.engine, rate);
+        let result = self.rack.start(&mut self.engine);
         self.error = result.err();
     }
 
     fn stop_loop(&mut self) {
-        let result = self.sequencer.stop(&mut self.engine);
+        let result = self.rack.stop(&mut self.engine);
         self.error = result.err();
     }
 
-    fn sequence_panel(&mut self, ui: &mut Ui, loop_position: Option<u64>, sample_rate: u32) {
-        let enabled = *self.sequencer.enabled();
-        let active = self.sequencer.is_active();
-        let bpm = self.sequencer.bpm();
-        let engine_ok = self.engine.as_ref().is_some_and(|engine| !engine.failed());
-        let ready = engine_ok && self.wave.is_some();
-        let current = loop_position.map(|position| sequencer::step_at(position, bpm, sample_rate));
+    fn add_current_channel(&mut self) {
+        let Some(clip) = self.current_clip.clone() else {
+            self.error = Some("Семпл не загружен".into());
+            return;
+        };
+        let result =
+            self.rack
+                .add_channel(wav_label(self.source.as_deref()), clip, &mut self.engine);
+        self.error = result.err();
+    }
 
-        let mut toggled = None;
-        let mut edited_bpm = None;
+    fn remove_channel(&mut self, channel: ChannelId) {
+        let result = self.rack.remove_channel(channel, &mut self.engine);
+        self.error = result.err();
+    }
+
+    fn assign_insert(&mut self, channel: ChannelId) {
+        let result = self.rack.assign_insert(channel);
+        self.error = result.err();
+    }
+
+    /// FL-style Channel Rack panel: global BPM + loop start/stop, one row per
+    /// WAV channel with its own 16 step switches, insert and remove buttons.
+    /// All actions are collected as indices/ids and applied after drawing; the
+    /// state methods live in `rack.rs` and are unit-tested with a fake transport.
+    fn sequence_panel(&mut self, ui: &mut Ui, loop_position: Option<u64>, sample_rate: u32) {
+        let active = self.rack.is_active();
+        let bpm = self.rack.bpm();
+        let engine_ok = self.engine.as_ref().is_some_and(|engine| !engine.failed());
+        let current_wav = wav_label(self.source.as_deref());
+        let can_add = engine_ok && self.current_clip.is_some() && self.loading.is_none() && !active;
+        let can_edit_rack = engine_ok && !active;
+        let at_max = self.rack.len() >= audio_engine::MAX_RACK_CHANNELS;
+        let current = loop_position.map(|position| step_at(position, bpm, sample_rate));
+        // Height left for the scrollable rows after the frame chrome, the
+        // footer and the key hint. Five rows fit at 1110x720; extra rows scroll,
+        // and the minimum 990x620 window keeps a smaller scrollable area.
+        let rack_scroll = (ui.available_height() - 132.0).clamp(72.0, 240.0);
+
+        let mut toggled: Option<(ChannelId, usize)> = None;
+        let mut assign_clicked: Option<ChannelId> = None;
+        let mut remove_clicked: Option<ChannelId> = None;
+        let mut add_clicked = false;
+        let mut edited_bpm: Option<f64> = None;
         let mut start_clicked = false;
         let mut stop_clicked = false;
 
@@ -335,15 +408,14 @@ impl Sampler {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 6.);
                 ui.horizontal(|ui| {
+                    ui.label(RichText::new("Channel Rack").strong().size(16.).color(INK))
+                        .on_hover_text(
+                            "FL-style стойка: у каждого WAV-канала свои 16 шагов 1/16 \
+                         (PPQ 960 → шаг 240 тиков); такт 4/4 = 3840 тиков",
+                        );
                     ui.label(
-                        RichText::new("Цикл · такт 4/4")
-                            .strong()
-                            .size(16.)
-                            .color(INK),
-                    );
-                    ui.label(
-                        RichText::new(format!("1/16 = {STEP_TICKS} тиков"))
-                            .size(12.)
+                        RichText::new(format!("1/16 = {} тиков", sequencer::STEP_TICKS))
+                            .size(11.)
                             .color(MUTED),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -352,16 +424,18 @@ impl Sampler {
                         } else {
                             "Запустить цикл"
                         };
-                        let enabled_btn = if active { engine_ok } else { ready };
+                        let hover = if active {
+                            "Остановить перебор шагов; обычное прослушивание WAV продолжится"
+                        } else if !engine_ok {
+                            "Подключите аудиовыход"
+                        } else if self.rack.is_empty() {
+                            "Добавьте WAV в стойку: загрузите WAV или нажмите «+ WAV в стойку»"
+                        } else {
+                            "Один такт 4/4 с шага 1: включённые шаги запускают свои WAV-каналы"
+                        };
                         let response = ui
-                            .add_enabled(enabled_btn, button(label, 140., !active))
-                            .on_hover_text(if active {
-                                "Остановить перебор шагов; обычное прослушивание WAV продолжится"
-                            } else if !ready {
-                                "Загрузите WAV и подключите аудиовыход"
-                            } else {
-                                "Один такт 4/4 с шага 1: включённые шаги перезапускают текущий WAV"
-                            });
+                            .add_enabled(engine_ok, panel_button(label, 132., !active))
+                            .on_hover_text(hover);
                         if response.clicked() {
                             if active {
                                 stop_clicked = true;
@@ -385,78 +459,225 @@ impl Sampler {
                         if drag.changed() {
                             edited_bpm = Some(value);
                         }
+                        ui.add_space(2.);
+                        let add_hover = if active {
+                            "Остановите цикл, чтобы изменить состав стойки".to_string()
+                        } else if self.loading.is_some() {
+                            "Идёт загрузка WAV".to_string()
+                        } else if !engine_ok {
+                            "Нет аудиовыхода".to_string()
+                        } else if self.current_clip.is_none() {
+                            "Загрузите WAV в семплер".to_string()
+                        } else if at_max {
+                            format!(
+                                "Максимум {} каналов — удалите канал, чтобы добавить новый",
+                                audio_engine::MAX_RACK_CHANNELS
+                            )
+                        } else {
+                            format!(
+                                "Добавить текущий WAV «{current_wav}» как ещё один канал стойки"
+                            )
+                        };
+                        let add = ui
+                            .add_enabled(can_add, panel_button("+ WAV в стойку", 108., false))
+                            .on_hover_text(add_hover);
+                        if add.clicked() {
+                            add_clicked = true;
+                        }
                     });
                 });
-                ui.horizontal(|ui| {
-                    let gap = 4.0;
-                    let width = ((ui.available_width() - gap * (STEP_COUNT as f32 - 1.0))
-                        / STEP_COUNT as f32)
-                        .clamp(22.0, 40.0);
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for index in 0..STEP_COUNT {
-                        let on = self.sequencer.is_enabled(index);
-                        let is_current = active && current == Some(index);
-                        let (fg, fill) = if on { (BG, MINT) } else { (MUTED, BUTTON_OFF) };
-                        let stroke = if is_current {
-                            egui::Stroke::new(2.0, ACCENT)
-                        } else {
-                            egui::Stroke::NONE
-                        };
-                        let button = Button::new(
-                            RichText::new(format!("{}", index + 1)).size(13.).color(fg),
-                        )
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(4)
-                        .min_size(vec2(width, 34.));
-                        let hint = format!(
-                            "Шаг {}: {} — нажмите, чтобы {}",
-                            index + 1,
-                            if on {
-                                "включён"
-                            } else {
-                                "выключен"
-                            },
-                            if on {
-                                "выключить"
-                            } else {
-                                "включить"
-                            }
-                        );
-                        if ui.add(button).on_hover_text(hint).clicked() {
-                            toggled = Some(index);
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    let status = match (active, current) {
-                        (true, Some(step)) => {
-                            RichText::new(format!("Играет · шаг {} из {STEP_COUNT}", step + 1))
+
+                egui::ScrollArea::vertical()
+                    .id_salt("channel_rack")
+                    .max_height(rack_scroll)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(4., 4.);
+                        if self.rack.is_empty() {
+                            ui.add_space(4.);
+                            ui.label(
+                                RichText::new(
+                                    "Стойка пуста · загрузите WAV, и он станет первым каналом, \
+                                     или нажмите «+ WAV в стойку»",
+                                )
                                 .size(13.)
-                                .color(MINT)
+                                .color(MUTED),
+                            );
+                            return;
                         }
-                        (true, None) => RichText::new("Цикл запускается…").size(13.).color(MUTED),
-                        (false, _) => RichText::new(format!(
-                            "Остановлен · включено шагов: {}",
-                            enabled.iter().filter(|&&on| on).count()
+                        for (row_index, row) in self.rack.rows().iter().enumerate() {
+                            let channel = row.channel();
+                            let steps = *row.steps();
+                            let assigned = self.rack.insert_label(channel);
+                            let insert_text =
+                                assigned.clone().unwrap_or_else(|| "Назначить".into());
+                            let label = format!("{}. {}", row_index + 1, row.source());
+                            let label_hover = format!(
+                                "{} · {} · asset #{}",
+                                row.name(),
+                                row.source(),
+                                row.asset().0
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4., 0.);
+                                ui.add_sized(
+                                    [112.0, 26.0],
+                                    egui::Label::new(RichText::new(label).size(12.5).color(INK))
+                                        .truncate(),
+                                )
+                                .on_hover_text(label_hover);
+                                let insert_hover = match &assigned {
+                                    Some(name) => {
+                                        format!("{name} уже назначен · повторный клик сохранит его")
+                                    }
+                                    None => "Назначить первый свободный Insert \
+                                             (Project::route_to_free_insert)"
+                                        .to_string(),
+                                };
+                                let insert_button = Button::new(
+                                    RichText::new(insert_text)
+                                        .size(12.)
+                                        .color(if assigned.is_some() { MINT } else { INK }),
+                                )
+                                .fill(if assigned.is_some() {
+                                    INSERT_ON
+                                } else {
+                                    BUTTON_OFF
+                                })
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(4)
+                                .min_size(vec2(96., 26.));
+                                if ui.add(insert_button).on_hover_text(insert_hover).clicked() {
+                                    assign_clicked = Some(channel);
+                                }
+                                let remove_button = Button::new(
+                                    RichText::new("×").size(15.).color(if can_edit_rack {
+                                        INK
+                                    } else {
+                                        MUTED
+                                    }),
+                                )
+                                .fill(BUTTON_OFF)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(4)
+                                .min_size(vec2(24., 26.));
+                                let remove_hover = if active {
+                                    "Остановите цикл, чтобы изменить состав стойки".to_string()
+                                } else if !engine_ok {
+                                    "Нет аудиовыхода".to_string()
+                                } else {
+                                    format!(
+                                        "Удалить «{}» из стойки и освободить Insert",
+                                        row.source()
+                                    )
+                                };
+                                if ui
+                                    .add_enabled(can_edit_rack, remove_button)
+                                    .on_hover_text(remove_hover)
+                                    .clicked()
+                                {
+                                    remove_clicked = Some(channel);
+                                }
+                                // Compact step switches fill the remaining row
+                                // width: 16 equal buttons with a 2 px gap. The
+                                // zero horizontal padding lets the two-digit
+                                // numbers fit in ~18 px at the minimum window.
+                                let gap = 2.0;
+                                ui.spacing_mut().button_padding = vec2(0., 2.);
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let width = ((ui.available_width()
+                                    - gap * (STEP_COUNT as f32 - 1.0))
+                                    / STEP_COUNT as f32)
+                                    .clamp(14.0, 30.0);
+                                for (index, &on) in steps.iter().enumerate() {
+                                    let is_current = active && current == Some(index);
+                                    let (fg, fill) =
+                                        if on { (BG, MINT) } else { (MUTED, BUTTON_OFF) };
+                                    let stroke = if is_current {
+                                        egui::Stroke::new(2.0, ACCENT)
+                                    } else {
+                                        egui::Stroke::NONE
+                                    };
+                                    let button = Button::new(
+                                        RichText::new(format!("{}", index + 1)).size(11.).color(fg),
+                                    )
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(3)
+                                    .min_size(vec2(width, 26.));
+                                    let hint = format!(
+                                        "{} · шаг {}: {} — нажмите, чтобы {}",
+                                        row.source(),
+                                        index + 1,
+                                        if on {
+                                            "включён"
+                                        } else {
+                                            "выключен"
+                                        },
+                                        if on {
+                                            "выключить"
+                                        } else {
+                                            "включить"
+                                        }
+                                    );
+                                    if ui.add(button).on_hover_text(hint).clicked() {
+                                        toggled = Some((channel, index));
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                ui.horizontal(|ui| {
+                    let enabled_total = self.rack.enabled_steps();
+                    let status = match (active, current) {
+                        (true, Some(step)) => RichText::new(format!(
+                            "Играет · шаг {} из {STEP_COUNT} · шагов: {enabled_total}",
+                            step + 1
                         ))
-                        .size(13.)
+                        .size(12.)
+                        .color(MINT),
+                        (true, None) => {
+                            RichText::new(format!("Цикл запускается… · шагов: {enabled_total}"))
+                                .size(12.)
+                                .color(MUTED)
+                        }
+                        (false, _) if self.rack.is_empty() => {
+                            RichText::new("Остановлен · стойка пуста")
+                                .size(12.)
+                                .color(MUTED)
+                        }
+                        (false, _) => RichText::new(format!(
+                            "Остановлен · каналов: {} · шагов: {enabled_total}",
+                            self.rack.len()
+                        ))
+                        .size(12.)
                         .color(MUTED),
                     };
                     ui.label(status);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (used, total) = self.rack.insert_usage();
                         let step_ms = 60_000.0 / bpm.max(1.0) / 4.0;
                         ui.label(
-                            RichText::new(format!("{step_ms:.0} мс/шаг · 16 шагов = такт"))
-                                .size(12.)
+                            RichText::new(format!("Insert {used}/{total} · {step_ms:.0} мс/шаг"))
+                                .size(11.)
                                 .color(MUTED),
                         );
                     });
                 });
             });
 
-        if let Some(index) = toggled {
-            self.toggle_step(index);
+        if let Some((channel, index)) = toggled {
+            self.toggle_step(channel, index);
+        }
+        if let Some(channel) = assign_clicked {
+            self.assign_insert(channel);
+        }
+        if add_clicked {
+            self.add_current_channel();
+        }
+        if let Some(channel) = remove_clicked {
+            self.remove_channel(channel);
         }
         if let Some(bpm) = edited_bpm {
             self.set_bpm(bpm);
@@ -506,9 +727,11 @@ impl Sampler {
                     &name
                 };
                 ui.add(egui::Label::new(RichText::new(title).size(20.).color(INK)).truncate());
-                // Reserve vertical room for the ordinary controls, the loop
-                // panel and the hint; the waveform takes the remaining height.
-                let wave_height = (ui.available_height() - 262.0).max(84.0);
+                // The waveform yields height to the manual controls, the
+                // Channel Rack panel and the hint; at the 990x620 minimum it
+                // stays a compact 56 px strip and the rack rows scroll inside
+                // their own bounded area (five rows fit at 1110x720).
+                let wave_height = (ui.available_height() - 360.0).clamp(56.0, 160.0);
                 waveform::draw(ui, self.wave.as_ref(), position, wave_height);
                 ui.add_space(6.);
                 self.controls(ui, position > 0 || loop_position.is_some());
@@ -528,6 +751,14 @@ impl Sampler {
     }
 }
 
+/// Display name of the current WAV for channel labels and tooltips.
+fn wav_label(source: Option<&Path>) -> String {
+    source
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Orbit.wav".into())
+}
+
 fn button(label: &str, width: f32, primary: bool) -> Button<'_> {
     let (fg, bg) = if primary { (BG, MINT) } else { (INK, PANEL) };
     Button::new(RichText::new(label).size(16.).color(fg))
@@ -535,4 +766,19 @@ fn button(label: &str, width: f32, primary: bool) -> Button<'_> {
         .stroke(egui::Stroke::NONE)
         .corner_radius(6)
         .min_size(vec2(width, 38.))
+}
+
+/// Compact button for the Channel Rack panel. Secondary buttons use the darker
+/// `BUTTON_OFF` fill so they stay visible on the `PANEL` surface.
+fn panel_button(label: &str, width: f32, primary: bool) -> Button<'_> {
+    let (fg, bg) = if primary {
+        (BG, MINT)
+    } else {
+        (INK, BUTTON_OFF)
+    };
+    Button::new(RichText::new(label).size(13.).color(fg))
+        .fill(bg)
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(5)
+        .min_size(vec2(width, 30.))
 }

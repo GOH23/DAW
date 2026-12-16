@@ -25,8 +25,10 @@ impl Waveform {
     }
 }
 
+/// Draw the waveform strip. The caller sizes it from the remaining window
+/// height so several Channel Rack rows fit; 56 px is the floor at 990x620.
 pub fn draw(ui: &mut Ui, wave: Option<&Waveform>, position: usize, height: f32) {
-    let size = vec2(ui.available_width(), height.max(96.));
+    let size = vec2(ui.available_width(), height.max(56.));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 8, Color32::from_rgb(14, 17, 24));

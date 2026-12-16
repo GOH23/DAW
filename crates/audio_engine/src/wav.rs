@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use audioadapter_buffers::owned::InterleavedOwned;
 use rubato::{Fft, FixedSync, Resampler};
-use std::{fs::File, path::Path};
+use std::{fmt, fs::File, path::Path, sync::Arc};
 use symphonia::core::{
     formats::{TrackType, probe::Hint},
     io::{MediaSource, MediaSourceStream},
@@ -11,14 +11,35 @@ use symphonia::core::{
 // Bound both the decoded and resampled buffers for the in-memory prototype.
 const MAX_FRAMES: usize = 48_000 * 605;
 
+/// Decoded, output-rate stereo PCM shared by cheap clones.
+///
+/// The frames live behind an [`Arc`]: decoding produces one clip, and every
+/// clone used to publish it to the control thread, a Channel Rack snapshot or
+/// the audio renderer shares the same immutable buffer instead of copying it.
+/// The last clone dropped frees the PCM; owners only release clips outside the
+/// audio callback (the renderer moves replaced clips out through the retired
+/// queues).
+#[derive(Clone)]
 pub struct Clip {
-    pub(super) frames: Box<[[f32; 2]]>,
+    pub(super) frames: Arc<[[f32; 2]]>,
     pub(super) rate: u32,
 }
 
 impl Clip {
+    /// Borrow the immutable stereo frames (`[left, right]` per frame).
     pub fn frames(&self) -> &[[f32; 2]] {
         &self.frames
+    }
+}
+
+impl fmt::Debug for Clip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Summarize rather than print every PCM frame: a clip may hold
+        // hundreds of seconds of audio.
+        f.debug_struct("Clip")
+            .field("frames", &self.frames.len())
+            .field("rate", &self.rate)
+            .finish()
     }
 }
 
@@ -111,7 +132,7 @@ pub fn decode(input: Box<dyn MediaSource>, output_rate: u32) -> Result<Clip> {
     let frames = samples
         .chunks_exact(channels)
         .map(|pair| [pair[0], pair[channels - 1]].map(|v| v.clamp(-1.0, 1.0)))
-        .collect();
+        .collect::<Arc<[[f32; 2]]>>();
     Ok(Clip {
         frames,
         rate: output_rate,
@@ -163,5 +184,40 @@ mod tests {
         assert!(decode(pcm(1, &[]), 48000).is_err());
         assert!(decode(pcm(3, &[0; 30]), 48000).is_err());
         assert!(decode(Box::new(Cursor::new(vec![1; 16])), 48000).is_err());
+    }
+
+    #[test]
+    fn clone_shares_frames_without_copying_pcm() {
+        let clip = decode(pcm(2, &[16384, -8192, 8192, 16384, -16384, 0]), 44100).unwrap();
+        let original_ptr = clip.frames().as_ptr();
+        assert_eq!(Arc::strong_count(&clip.frames), 1);
+
+        let clone = clip.clone();
+        assert_eq!(Arc::strong_count(&clip.frames), 2);
+        assert!(std::ptr::eq(clone.frames().as_ptr(), original_ptr));
+        assert_eq!(clone.frames(), clip.frames());
+        assert_eq!(clone.rate, clip.rate);
+        assert_eq!(
+            clone.frames(),
+            [[0.5, -0.25], [0.25, 0.5], [-0.5, 0.0]].as_slice()
+        );
+
+        // Dropping one handle keeps the shared PCM alive for the other.
+        drop(clone);
+        assert_eq!(Arc::strong_count(&clip.frames), 1);
+        assert!(std::ptr::eq(clip.frames().as_ptr(), original_ptr));
+        assert_eq!(
+            clip.frames(),
+            [[0.5, -0.25], [0.25, 0.5], [-0.5, 0.0]].as_slice()
+        );
+    }
+
+    #[test]
+    fn debug_summarizes_clip_without_listing_frames() {
+        let clip = decode(pcm(1, &[8192, 8192, 8192]), 44100).unwrap();
+        let text = format!("{clip:?}");
+        assert!(text.contains("frames: 3"), "{text}");
+        assert!(text.contains("rate: 44100"), "{text}");
+        assert!(!text.contains("0.25"), "{text}");
     }
 }
