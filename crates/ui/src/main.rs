@@ -21,6 +21,7 @@ mod rack;
 mod sequencer;
 mod studio;
 mod vocal;
+mod voice;
 mod waveform;
 
 use clap::Parser;
@@ -74,6 +75,8 @@ enum CliMode {
         #[arg(long, default_value_t = 120.)]
         bpm: f64,
     },
+    /// Read or import a vocal score in a local project, without a sound device.
+    Vocal(voice::Offline),
     /// Analyze a .daw project. With --output write an aligned copy, leaving vocals fixed.
     Follow(follow::Offline),
     /// Render a portable project without a sound device.
@@ -100,6 +103,7 @@ enum CliMode {
 async fn main() -> anyhow::Result<()> {
     let opts = Options::parse();
     match opts.mode {
+        Some(CliMode::Vocal(req)) => req.run()?,
         Some(CliMode::Follow(req)) => req.run()?,
         Some(CliMode::Sync { request, bpm }) => vocal::offline(request, bpm)?,
         Some(CliMode::Export(req)) => req.execute()?,
@@ -145,6 +149,7 @@ enum EditorTab {
     #[default]
     Rack,
     PianoRoll,
+    Voice,
     Playlist,
     Mixer,
 }
@@ -154,6 +159,7 @@ struct Sampler {
     project_epoch: u64,
     starter: bool,
     desk: mixer::Desk,
+    voice: voice::Editor,
     engine: Option<AudioEngine>,
     /// Channel Rack: project channels, pattern-backed steps, history and the
     /// local loop flag.
@@ -449,6 +455,12 @@ impl Sampler {
                     || input.consume_key(egui::Modifiers::NONE, Key::Backspace));
             (undo, redo_shift_z || redo_y, delete)
         });
+        if self.editor_tab == EditorTab::Voice {
+            if undo || redo {
+                self.voice_history(redo);
+            }
+            return;
+        }
         if self.editor_tab == EditorTab::Mixer {
             if undo || redo {
                 self.error = self.rack.recall_mix(redo, &mut self.engine).err();
@@ -518,6 +530,17 @@ impl Sampler {
             }
             if ui
                 .add(tab_button(
+                    "Вокал",
+                    78.,
+                    self.editor_tab == EditorTab::Voice,
+                ))
+                .on_hover_text("Вокальный Piano Roll · F8")
+                .clicked()
+            {
+                self.editor_tab = EditorTab::Voice;
+            }
+            if ui
+                .add(tab_button(
                     "Микшер",
                     82.,
                     self.editor_tab == EditorTab::Mixer,
@@ -528,6 +551,10 @@ impl Sampler {
                 self.editor_tab = EditorTab::Mixer;
             }
             ui.separator();
+            if self.editor_tab == EditorTab::Voice {
+                ui.colored_label(MINT, "Vocal Piano Roll");
+                return;
+            }
             if self.editor_tab == EditorTab::Mixer {
                 self.mix_actions(ui);
                 return;
@@ -627,8 +654,13 @@ impl Sampler {
                 {
                     self.editor_tab = EditorTab::Mixer;
                 }
+                if !ui.ctx().text_edit_focused()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F8))
+                {
+                    self.editor_tab = EditorTab::Voice;
+                }
                 let rack_tab = self.editor_tab == EditorTab::Rack;
-                if self.editor_tab != EditorTab::Mixer {
+                if !matches!(self.editor_tab, EditorTab::Mixer | EditorTab::Voice) {
                     let name = if self.loading.is_some() {
                         "Загрузка…".into()
                     } else {
@@ -661,6 +693,10 @@ impl Sampler {
                 self.editor_bar(ui);
                 let dual = rack_tab && !self.rack.is_empty() && ui.available_height() >= 387.;
                 self.handle_shortcuts(ui, dual || self.editor_tab == EditorTab::PianoRoll);
+                if self.editor_tab == EditorTab::Voice {
+                    self.voice_panel(ui, song_tick);
+                    return;
+                }
                 if self.editor_tab == EditorTab::Mixer {
                     self.show_mixer(ui);
                     return;

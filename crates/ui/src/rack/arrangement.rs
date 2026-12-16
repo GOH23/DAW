@@ -22,6 +22,7 @@ pub(super) struct Arrangement {
     past: Vec<Snapshot>,
     future: Vec<Snapshot>,
     pub(super) next_audio: u64,
+    pub(super) vocals: BTreeMap<AssetId, super::session::VocalTake>,
 }
 
 type Snapshot = (Playlist, Option<Slot>);
@@ -153,7 +154,7 @@ impl ChannelRack {
 
     fn collect_audio(&mut self) {
         let a = &mut self.arrangement;
-        let keep: BTreeSet<_> = std::iter::once(&self.project.playlist)
+        let mut keep: BTreeSet<_> = std::iter::once(&self.project.playlist)
             .chain(a.past.iter().chain(&a.future).map(|s| &s.0))
             .flat_map(|p| &p.lanes)
             .flat_map(|lane| &lane.clips)
@@ -162,6 +163,8 @@ impl ChannelRack {
                 _ => None,
             })
             .collect();
+        a.vocals.retain(|id, _| keep.contains(id));
+        keep.extend(a.vocals.values().map(|t| t.original));
         a.assets.retain(|k, _| keep.contains(k));
         a.previews.retain(|k, _| keep.contains(k));
     }

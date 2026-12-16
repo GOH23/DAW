@@ -71,6 +71,12 @@ impl Studio {
         self.execute(Command::Dequeue(req)).await
     }
     #[tool(
+        description = "Inspect one Playlist WAV by lane and start_ticks. For requested vocal edits supply its fresh revision and a one-based note. Use detect=true with revision on an unmarked WAV. Unit selects a recorded syllable, text and phones only annotate. Poll daw_status.vocal_roll by id. No playback."
+    )]
+    async fn daw_vocal(&self, Parameters(req): Parameters<super::Vocal>) -> CallToolResult {
+        self.execute(Command::Vocal(req)).await
+    }
+    #[tool(
         description = "Preview aligning Playlist instrument WAV lanes to vocal accents. Inspect daw_arrangement first. Put the drum lane first in targets. Poll daw_status.follow for this id and state ready. Never edits the voice or plays audio."
     )]
     async fn daw_follow(&self, Parameters(req): Parameters<super::Follow>) -> CallToolResult {

@@ -93,6 +93,7 @@ impl Sampler {
             }
         }
         self.project_epoch += 1;
+        self.voice.reset();
         self.rack = rack;
         self.starter = false;
         self.loading = None;
@@ -125,6 +126,7 @@ impl Files {
         Ok(json!({"accepted":true,"id":self.id}))
     }
     pub fn remote(&mut self, s: &Sampler, req: ProjectAction) -> Result<Value> {
+        s.voice_ready()?;
         ensure!(
             !self.closing && !self.opening,
             "Закрытие или загрузка проекта"
@@ -161,6 +163,7 @@ impl Files {
         self.clean.as_ref() != Some(h) && self.recovered.as_ref() != Some(h)
     }
     pub fn open(&mut self, s: &Sampler, path: Option<PathBuf>, recovery: bool) -> Result<()> {
+        s.voice_ready()?;
         ensure!(self.recorder.is_none(), "Сначала завершите запись");
         let rate = s.rate();
         let before = s.rack.session();
@@ -187,6 +190,9 @@ impl Files {
         Ok(())
     }
     fn save(&mut self, s: &Sampler, ask: bool, auto: bool) -> Result<()> {
+        if !auto {
+            s.voice_ready()?;
+        }
         let snap = s.rack.session();
         let path = if auto {
             if !self.changed(&snap.header) {
@@ -228,6 +234,7 @@ impl Files {
         Ok(())
     }
     fn export(&mut self, s: &Sampler, kind: OutputKind) -> Result<()> {
+        s.voice_ready()?;
         let session = s.rack.session();
         let ext = kind.extension();
         let path = if kind == OutputKind::Stems {
@@ -359,6 +366,11 @@ impl Files {
     }
     pub fn maintain(&mut self, ctx: &egui::Context, s: &Sampler, inserting: bool) {
         if ctx.input(|i| i.viewport().close_requested()) {
+            if let Err(e) = s.voice_ready() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.fail(e);
+                return;
+            }
             if self.pending.is_none()
                 && !inserting
                 && self.recorder.is_none()

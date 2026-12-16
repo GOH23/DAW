@@ -2,6 +2,7 @@
 //! original file frames, never resampled or clipped playback buffers.
 pub mod follow;
 mod pitch;
+pub mod singing;
 pub mod sync;
 use crate::write_audio;
 use anyhow::{Context, Result, ensure};

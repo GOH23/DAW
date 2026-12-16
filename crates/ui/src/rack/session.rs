@@ -19,6 +19,12 @@ const MAX_HEADER: usize = 16 << 20;
 const MAX_PCM: u64 = 2 << 30;
 const AUDIO: u64 = 1 << 63;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VocalTake {
+    pub original: AssetId,
+    pub score: native_audio::audio::singing::Score,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Asset {
     name: String,
     frames: u64,
@@ -34,6 +40,8 @@ pub struct Header {
     rows: Vec<ChannelId>,
     rate: u32,
     assets: BTreeMap<AssetId, Asset>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    vocals: BTreeMap<AssetId, VocalTake>,
 }
 pub struct Session {
     pub header: Header,
@@ -41,6 +49,41 @@ pub struct Session {
 }
 
 impl ChannelRack {
+    pub fn vocal_take(&self, id: AssetId) -> Option<&VocalTake> {
+        self.arrangement.vocals.get(&id)
+    }
+
+    pub fn commit_vocal(
+        &mut self,
+        slot: project_model::Slot,
+        take: VocalTake,
+        clip: Clip,
+        wave: Waveform,
+        transport: &mut dyn RackTransport,
+    ) -> Result<()> {
+        let mut next = self
+            .playlist()
+            .clip(slot)
+            .context("Вокальный клип удалён")?
+            .clone();
+        let ClipSource::Audio { ref mut asset, .. } = next.source else {
+            anyhow::bail!("Выберите WAV");
+        };
+        let (name, original) = self.asset(take.original).context("Исходник не найден")?;
+        ensure!(
+            self.vocal_take(*asset).map_or(*asset, |t| t.original) == take.original
+                && self.vocal_take(take.original).is_none()
+                && original.rate() == clip.rate()
+                && original.frames().len() == clip.frames().len(),
+            "Исходник изменился"
+        );
+        take.score.validate(clip.frames().len(), clip.rate())?;
+        *asset = self.keep_audio(format!("Vox · {name}"), wave, clip);
+        self.arrangement.vocals.insert(*asset, take);
+        self.place(Some(slot), slot.lane, next, transport)
+            .map_err(anyhow::Error::msg)
+    }
+
     pub fn session(&self) -> Session {
         let mut clips = BTreeMap::new();
         let mut assets = BTreeMap::new();
@@ -58,7 +101,7 @@ impl ChannelRack {
         for row in &self.rows {
             add(row.asset, &row.source, &row.clip)
         }
-        let used = self
+        let mut used = self
             .playlist()
             .lanes
             .iter()
@@ -68,6 +111,14 @@ impl ChannelRack {
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
+        let vocals = self
+            .arrangement
+            .vocals
+            .iter()
+            .filter(|(k, _)| used.contains(k))
+            .map(|(k, t)| (*k, t.clone()))
+            .collect::<BTreeMap<_, _>>();
+        used.extend(vocals.values().map(|t| t.original));
         for id in used {
             if let Some((name, clip)) = self.asset(id) {
                 add(id, name, clip)
@@ -83,6 +134,7 @@ impl ChannelRack {
                 rows: self.rows.iter().map(|r| r.channel).collect(),
                 rate,
                 assets,
+                vocals,
             },
             clips,
         }
@@ -209,6 +261,27 @@ impl Header {
                     used.insert(asset);
                 }
             }
+        }
+        for (&id, take) in &self.vocals {
+            ensure!(
+                id.0 > AUDIO
+                    && used.contains(&id)
+                    && take.original.0 > AUDIO
+                    && take.original.0 < u64::MAX
+                    && !self.vocals.contains_key(&take.original),
+                "Некорректная ссылка вокала"
+            );
+            let rendered = self.assets.get(&id).context("Нет вокальной дорожки")?;
+            let src = self
+                .assets
+                .get(&take.original)
+                .context("Нет исходника вокала")?;
+            ensure!(
+                src.frames == rendered.frames && src.original == rendered.original,
+                "Длины дублей различаются"
+            );
+            take.score.validate(src.frames as usize, self.rate)?;
+            used.insert(take.original);
         }
         ensure!(
             self.assets.keys().copied().eq(used),
@@ -337,6 +410,7 @@ impl Session {
             ..Default::default()
         };
         r.arrangement.mode = h.mode;
+        r.arrangement.vocals = h.vocals;
         for channel in h.rows {
             let ch = &r.project.channels[&channel];
             let Instrument::Sampler(asset) = ch.instrument else {

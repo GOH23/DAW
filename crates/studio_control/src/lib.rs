@@ -315,6 +315,8 @@ pub enum Command {
     Enqueue(Create),
     /// Cancel one waiting or running queue entry.
     Dequeue(Ticket),
+    /// Read or edit one vocal note, or detect a new part on a Playlist WAV.
+    Vocal(Vocal),
     /// Preview a shared instrument timing edit using the Playlist vocal as the clock.
     Follow(Follow),
     /// Apply a ready follow preview as one undoable Playlist edit.
@@ -394,6 +396,65 @@ pub struct ProjectAction {
     #[arg(long)]
     #[serde(default)]
     pub pattern: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Vocal {
+    /// One-based Playlist WAV lane.
+    #[arg(long)]
+    pub lane: u32,
+    /// Exact placement start in project ticks from daw_arrangement.
+    #[arg(long)]
+    pub start_ticks: u64,
+    /// Select a one-based note. The response includes up to 32 notes from here.
+    #[arg(long)]
+    pub note: Option<u32>,
+    /// Required for edits. Use the revision of the last read.
+    #[arg(long)]
+    pub revision: Option<String>,
+    /// Analyze an unmarked WAV and attach its monophonic melody.
+    #[arg(long)]
+    #[serde(default)]
+    pub detect: bool,
+    /// Reveal the selected note in Vocal Piano Roll.
+    #[arg(long)]
+    #[serde(default)]
+    pub show: bool,
+    /// Use a different recorded syllable by one-based unit number.
+    #[arg(long)]
+    pub unit: Option<u32>,
+    /// Lyric label. Does not synthesize unheard words.
+    #[arg(long)]
+    pub text: Option<String>,
+    /// Phoneme annotation.
+    #[arg(long)]
+    pub phones: Option<String>,
+    /// Duration of the consonant before the note, 0 to 250 ms.
+    #[arg(long)]
+    pub pickup_ms: Option<u16>,
+    /// New onset in ticks relative to the original untrimmed WAV.
+    #[arg(long)]
+    pub start: Option<u64>,
+    /// New duration in ticks.
+    #[arg(long)]
+    pub length: Option<u64>,
+    /// MIDI key within an octave of the recorded note.
+    #[arg(long)]
+    pub key: Option<u8>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub cents: Option<i16>,
+    /// Added vibrato depth in cents, 0 to 150.
+    #[arg(long)]
+    pub vibrato: Option<u16>,
+    /// Vibrato rate in Hz, 2 to 10.
+    #[arg(long)]
+    pub speed: Option<f64>,
+    /// Aspiration amount, 0 to 100.
+    #[arg(long)]
+    pub breath: Option<u8>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub gain_db: Option<i8>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]

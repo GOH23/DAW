@@ -130,6 +130,7 @@ impl Studio {
         let s = &mut self.sampler;
         let engine = s.engine.as_ref().filter(|e| !e.failed());
         match command {
+            Command::Vocal(req) => return s.voice_request(req),
             Command::Notes(req) => return crate::notes::dispatch(s, req),
             Command::Project(req) => {
                 placement::ready(s)?;
@@ -231,6 +232,7 @@ impl Studio {
                     "native":self.models.status(),
                     "audio_lab":self.lab.status(),
                     "vocal_sync":self.vocal.status,
+                    "vocal_roll":s.voice.status,
                     "follow":self.follow.status,
                     "placement":self.inserts.status,
                 }));
@@ -336,6 +338,14 @@ impl Studio {
                 status["message"].as_str().unwrap_or("Готово"),
                 status["output"].as_str().unwrap_or(""),
                 status["state"] == "failed",
+            );
+        }
+        if let Some(result) = self.sampler.voice_poll() {
+            self.activity.record(
+                "Вокал",
+                "Piano Roll",
+                result.as_ref().unwrap_or_else(|e| e),
+                result.is_err(),
             );
         }
         if let Some(result) = self.follow.poll(&self.sampler) {

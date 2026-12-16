@@ -16,6 +16,29 @@ pub const PALETTE: [Color32; 8] = [
 
 pub fn style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
+    // Keep Latin and Cyrillic metrics unchanged. Prefer an installed CJK
+    // font, with an optional kana font next to the executable for portable builds.
+    let mut fonts = egui::FontDefinitions::default();
+    let mut paths = vec![
+        std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        std::path::PathBuf::from("C:/Windows/Fonts/meiryo.ttc"),
+        std::path::PathBuf::from("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"),
+    ];
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    {
+        paths.push(dir.join("fonts/kana.otf"));
+    }
+    if let Some(data) = paths.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts
+            .font_data
+            .insert("CJK".into(), egui::FontData::from_owned(data).into());
+        for list in fonts.families.values_mut() {
+            list.push("CJK".into());
+        }
+        ctx.set_fonts(fonts);
+    }
     ctx.global_style_mut(|s| {
         s.spacing.interact_size.y = 26.;
         s.spacing.button_padding = vec2(9., 5.);
