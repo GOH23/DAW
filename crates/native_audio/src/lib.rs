@@ -54,6 +54,20 @@ impl Request {
             );
         } else {
             ensure!(!self.prompt.trim().is_empty(), "Введите описание");
+            if m.family == "ace_music" {
+                let lyrics = if self.lyrics.trim().is_empty() {
+                    "[Instrumental]"
+                } else {
+                    self.lyrics.as_str()
+                };
+                let len = "# Caption\n\n\n# Lyric\n\n".len()
+                    + self.prompt.chars().count()
+                    + lyrics.chars().count();
+                ensure!(
+                    len <= 4096,
+                    "Описание и текст превышают лимит ACE Music в 4096 символов"
+                );
+            }
             ensure!(
                 !self.prompt.contains('|'),
                 "Для одного трека уберите символ |"
@@ -134,6 +148,15 @@ pub fn run(
                     if !status.success() {
                         let log = fs::read(&log)?;
                         let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(1024)..]);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::process::ExitStatusExt;
+                            if status.signal() == Some(9) {
+                                bail!(
+                                    "Процесс модели остановлен системой (SIGKILL). Проверьте свободную память и сократите длительность."
+                                );
+                            }
+                        }
                         bail!("Сбой модели ({status}) · {}", tail.trim());
                     }
                     break;
@@ -255,6 +278,19 @@ mod tests {
         assert!(tune.validate().is_ok());
         tune.bpm = f64::NAN;
         assert!(tune.validate().is_err());
+    }
+    #[test]
+    fn flash_counts_unicode_characters_including_lyric_template() {
+        let mut req = job("flash-q4");
+        let budget = 4096 - "# Caption\n\n\n# Lyric\n[Instrumental]\n".len();
+        req.prompt = "я".repeat(budget);
+        assert!(req.validate().is_ok());
+        req.prompt.push('!');
+        assert!(req.validate().is_err());
+        req.lyrics = "Ночь".into();
+        assert!(req.validate().is_ok());
+        req.lyrics = "а".repeat(90);
+        assert!(req.validate().is_err());
     }
     #[test]
     fn bad_pcm_is_rejected_before_publication() {

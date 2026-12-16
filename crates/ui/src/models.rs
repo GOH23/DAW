@@ -1,4 +1,5 @@
-use crate::{ACCENT, EditorTab, INK, MINT, MUTED, Sampler, button, panel_button};
+use crate::creation::{self, Batch, KINDS};
+use crate::{ACCENT, EditorTab, MINT, MUTED, Sampler, button, panel_button};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{self, RichText, Ui};
 use native_audio::{MODELS, Model, Output, Request};
@@ -10,14 +11,28 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::oneshot;
+use studio_control::{Create, Kind, Place};
+use tokio::sync::mpsc;
+
+enum Event {
+    Take(u32, u32, Output),
+    Finished(Result<()>),
+}
+struct Take {
+    index: u32,
+    seed: u32,
+    output: Output,
+}
 
 struct Running {
     cancel: Arc<AtomicBool>,
     bytes: Arc<AtomicU64>,
     installing: bool,
     started: Instant,
-    receiver: oneshot::Receiver<Result<Option<Output>>>,
+    receiver: mpsc::UnboundedReceiver<Event>,
+    index: Arc<AtomicU64>,
+    stems: Arc<AtomicBool>,
+    total: u32,
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -34,7 +49,16 @@ pub struct Models {
     input: Option<PathBuf>,
     cpu: bool,
     running: Option<Running>,
-    output: Output,
+    results: Vec<Take>,
+    id: u64,
+    task: Kind,
+    takes: u32,
+    bars: u32,
+    use_bars: bool,
+    isolate: bool,
+    bar: u32,
+    pub place: Option<Place>,
+    external: Option<(Request, u32, bool)>,
     error: Option<String>,
     cancelled: bool,
     installed: Vec<&'static str>,
@@ -51,13 +75,23 @@ impl Default for Models {
             input: None,
             cpu: false,
             running: None,
-            output: Output::default(),
+            results: Vec::new(),
+            id: 0,
+            task: Kind::Music,
+            takes: 1,
+            bars: 4,
+            use_bars: true,
+            isolate: false,
+            bar: 1,
+            place: None,
+            external: None,
             error: None,
             cancelled: false,
             installed: Vec::new(),
             runtime: false,
         };
         panel.refresh();
+        panel.model = creation::pick(panel.task, &panel.installed);
         panel
     }
 }
@@ -82,38 +116,111 @@ impl Models {
             None if self.cancelled => "cancelled",
             _ => "idle",
         };
-        let files = self
-            .output
-            .files
+        let names = |out: &Output| {
+            out.files
+                .iter()
+                .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let takes = self
+            .results
             .iter()
-            .filter_map(|p| p.file_name()?.to_str())
+            .map(|t| {
+                serde_json::json!({
+                    "index":t.index,"seed":t.seed,"files":names(&t.output),"abc":t.output.abc
+                })
+            })
+            .collect::<Vec<_>>();
+        let files = self
+            .results
+            .iter()
+            .flat_map(|t| names(&t.output))
             .collect::<Vec<_>>();
         serde_json::json!({
             "selected": self.model.id, "installed": self.installed,
-            "audio_cpp": self.runtime, "state": state, "files": files, "abc": self.output.abc
+            "audio_cpp": self.runtime, "state": state, "files": files,
+            "abc": self.results.first().and_then(|t|t.output.abc.as_ref()),
+            "takes":takes,"id":self.id,"progress":self.progress(),
+            "error": self.error.as_deref().map(|_|"Ошибка модели. Подробности в студии.")
         })
+    }
+
+    pub fn progress(&self) -> Option<String> {
+        let r = self.running.as_ref()?;
+        let label = if r.installing {
+            "Установка"
+        } else if r.stems.load(Relaxed) {
+            "Вокал · HTDemucs"
+        } else if r.bytes.load(Relaxed) == u64::MAX {
+            "Рендер"
+        } else {
+            "Проверка весов"
+        };
+        Some(format!(
+            "{label}   ·   {}/{}   ·   {} с",
+            r.index.load(Relaxed),
+            r.total,
+            r.started.elapsed().as_secs()
+        ))
+    }
+
+    pub fn create(&mut self, req: &Create, input: Option<PathBuf>, bpm: f64) -> Result<u64> {
+        self.refresh();
+        let batch = Batch::plan(req, &self.installed, input, bpm, self.cpu)?;
+        let id = self.render_batch(batch, req.kind)?;
+        if let Some((job, _, _)) = &mut self.external {
+            // The form adds the task-specific description at submit time.
+            job.prompt = req.prompt.clone().unwrap_or_default();
+        }
+        Ok(id)
     }
 
     pub fn cpu(&self) -> bool {
         self.cpu
     }
 
-    pub fn render_remote(&mut self, job: Request) -> Result<()> {
+    pub fn render_remote(&mut self, job: Request) -> Result<u64> {
+        let m = job.validate()?;
+        let kind = if m.native_rust() {
+            Kind::Melody
+        } else if m.separation() {
+            Kind::Stems
+        } else if !job.lyrics.trim().is_empty() {
+            Kind::Vocal
+        } else if creation::models(Kind::Sample).contains(&m.id) {
+            Kind::Sample
+        } else {
+            Kind::Music
+        };
+        self.render_batch(Batch::single(job), kind)
+    }
+
+    fn render_batch(&mut self, batch: Batch, kind: Kind) -> Result<u64> {
         ensure!(self.running.is_none(), "Уже выполняется задача модели");
-        let model = job.validate()?;
+        let model = batch.job.validate()?;
         self.refresh();
         ensure!(
             self.installed.contains(&model.id),
-            "Сначала скачайте модель в студии"
+            "Сначала скачайте в студии модель {}",
+            model.id
         );
         ensure!(
             model.native_rust() || self.runtime,
             "Требуется библиотека audio.cpp"
         );
         self.model = model;
+        self.task = kind;
         self.seconds = self.seconds.min(model.max_seconds());
-        self.start(Some(job), None);
-        Ok(())
+        let draft = (batch.job.clone(), batch.takes, batch.isolate);
+        self.start(Some(batch), None);
+        self.external = Some(draft);
+        Ok(self.id)
+    }
+
+    pub fn cancel_task(&self) {
+        if let Some(render) = &self.running {
+            render.cancel.store(true, Relaxed);
+        }
     }
 
     pub fn cancel_render(&self) -> Result<()> {
@@ -126,60 +233,93 @@ impl Models {
         Ok(())
     }
 
-    fn start(&mut self, job: Option<Request>, file: Option<PathBuf>) {
+    fn start(&mut self, job: Option<Batch>, file: Option<PathBuf>) {
         if self.running.is_some() {
             return;
         }
         let model = self.model;
         let cancel = Arc::new(AtomicBool::new(false));
         let bytes = Arc::new(AtomicU64::new(0));
-        let (tx, receiver) = oneshot::channel();
+        let index = Arc::new(AtomicU64::new(1));
+        let stems = Arc::new(AtomicBool::new(false));
+        let (tx, receiver) = mpsc::unbounded_channel();
         self.error = None;
         self.cancelled = false;
-        self.output = Output::default();
+        self.results.clear();
+        self.external = None;
+        self.id += 1;
         self.running = Some(Running {
             cancel: cancel.clone(),
             bytes: bytes.clone(),
+            index: index.clone(),
+            stems: stems.clone(),
             installing: job.is_none(),
+            total: job.as_ref().map_or(1, |b| b.takes),
             started: Instant::now(),
             receiver,
         });
         tokio::task::spawn_blocking(move || {
-            let report = |value: Option<u64>| {
+            let report = |take: u32, split: bool, value: Option<u64>| {
                 if cancel.load(Relaxed) {
                     bail!("Задача отменена")
                 }
+                index.store(take.into(), Relaxed);
+                stems.store(split, Relaxed);
                 bytes.store(value.unwrap_or(u64::MAX), Relaxed);
                 Ok(())
             };
-            let run = || -> Result<Option<Output>> {
+            let run = || -> Result<()> {
                 let home = studio_control::home()?;
-                if let Some(request) = job {
-                    Ok(Some(native_audio::run(&home, &request, report)?))
+                if let Some(batch) = job {
+                    batch.run(&home, report, |i, seed, output| {
+                        tx.send(Event::Take(i, seed, output))
+                            .map_err(|_| anyhow::anyhow!("Студия закрыта"))
+                    })
                 } else {
-                    model.install(&home, file.as_deref(), &mut |n| report(Some(n)))?;
-                    Ok(None)
+                    model.install(&home, file.as_deref(), &mut |n| report(1, false, Some(n)))?;
+                    Ok(())
                 }
             };
-            let _ = tx.send(run());
+            let _ = tx.send(Event::Finished(run()));
         });
     }
+
     pub fn poll(&mut self) -> Option<Result<String, String>> {
         let r = self.running.as_mut()?;
         let result = match r.receiver.try_recv() {
-            Ok(v) => v,
-            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Ok(Event::Take(index, seed, output)) => {
+                let name = output
+                    .files
+                    .first()?
+                    .file_name()?
+                    .to_string_lossy()
+                    .to_string();
+                if let Some(t) = self.results.last_mut().filter(|t| t.index == index) {
+                    t.output.files.extend(output.files);
+                } else {
+                    self.results.push(Take {
+                        index,
+                        seed,
+                        output,
+                    });
+                }
+                return Some(Ok(format!("Дубль {index} · {name}")));
+            }
+            Ok(Event::Finished(v)) => v,
+            Err(mpsc::error::TryRecvError::Empty) => return None,
             Err(_) => Err(anyhow::anyhow!("Обработчик завершился без ответа")),
         };
+        let installing = r.installing;
         self.cancelled = result.is_err() && r.cancel.load(Relaxed);
         self.running = None;
         self.refresh();
         match result {
-            Ok(Some(out)) => {
-                self.output = out;
-                Some(Ok("Рендер завершён · WAV в библиотеке".into()))
-            }
-            Ok(None) => Some(Ok(format!("{} · веса установлены", self.model.name))),
+            Ok(()) if installing => Some(Ok(format!("{} · веса установлены", self.model.name))),
+            Ok(()) => Some(Ok(format!(
+                "{} · готово дублей {}",
+                self.model.name,
+                self.results.len()
+            ))),
             Err(_) if self.cancelled => Some(Err("Задача отменена".into())),
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
@@ -187,22 +327,35 @@ impl Models {
             }
         }
     }
+
     pub fn show(&mut self, ui: &mut Ui, sampler: &mut Sampler) {
         let idle = self.running.is_none();
         let old = self.model;
-        ui.label(
-            RichText::new("Локальная модель")
-                .strong()
-                .size(17.)
-                .color(INK),
-        );
+        let old_task = self.task;
         ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
+                ui.spacing_mut().button_padding.x = 5.;
+                for (kind, label) in KINDS {
+                    ui.selectable_value(&mut self.task, kind, label);
+                }
+            });
+            if old_task != self.task {
+                self.refresh();
+                self.model = creation::pick(self.task, &self.installed);
+                self.seconds = if self.task == Kind::Sample { 2 } else { 10 };
+                self.use_bars = self.task != Kind::Sample;
+                self.isolate = false;
+            }
             egui::ComboBox::from_id_salt("native-weights")
                 .width(ui.available_width())
                 .height(330.)
                 .selected_text(RichText::new(self.model.name).size(14.).strong())
                 .show_ui(ui, |ui| {
-                    for &m in MODELS {
+                    for &m in MODELS
+                        .iter()
+                        .filter(|m| creation::models(self.task).contains(&m.id))
+                    {
                         let label = if self.installed.contains(&m.id) {
                             RichText::new(format!("{}   ·   на диске", m.name)).color(MINT)
                         } else {
@@ -212,9 +365,10 @@ impl Models {
                     }
                 });
         });
-        if old != self.model {
+        if old != self.model || old_task != self.task {
+            self.external = None;
             self.refresh();
-            self.output = Output::default();
+            self.results.clear();
             self.error = None;
             self.cancelled = false;
             self.seconds = self.seconds.min(self.model.max_seconds());
@@ -294,27 +448,55 @@ impl Models {
             });
         }
         ui.separator();
+        if let Some((job, count, isolate)) = &self.external {
+            ui.collapsing(format!("Запрос MCP / CLI  ·  #{}", self.id), |ui| {
+                if !job.prompt.is_empty() {
+                    ui.label(&job.prompt);
+                }
+                if !job.lyrics.is_empty() {
+                    ui.label(&job.lyrics);
+                }
+                if let Some(file) = job.input.as_ref().and_then(|path| path.file_name()) {
+                    ui.label(file.to_string_lossy());
+                } else {
+                    ui.label(format!("Дублей · {count}     Seed · {}", job.seed));
+                }
+                if !m.native_rust() && !m.separation() {
+                    ui.label(format!("{} с  ·  {:.1} BPM", job.seconds, job.bpm));
+                }
+                if idle && ui.button("Перенести настройки в форму").clicked()
+                {
+                    self.prompt = job.prompt.clone();
+                    self.lyrics = job.lyrics.clone();
+                    self.seconds = job.seconds.clamp(1, m.max_seconds());
+                    self.use_bars = false;
+                    self.seed = job.seed;
+                    self.input = job.input.clone();
+                    self.takes = *count;
+                    self.isolate = *isolate;
+                }
+            });
+        }
         if let Some(r) = &self.running {
             let n = r.bytes.load(Relaxed);
-            let state = if r.installing {
-                "Загрузка весов"
-            } else if n == u64::MAX {
-                "Рендер"
-            } else {
-                "Проверка SHA-256"
-            };
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("{state}   ·   {} с", r.started.elapsed().as_secs()));
+                ui.label(self.progress().unwrap());
             });
             if n != u64::MAX {
-                ui.add(egui::ProgressBar::new(n as f32 / m.size as f32).show_percentage());
+                let total = if r.stems.load(Relaxed) {
+                    native_audio::find("demucs").unwrap().size
+                } else {
+                    m.size
+                };
+                ui.add(egui::ProgressBar::new(n as f32 / total as f32).show_percentage());
             }
             if r.cancel.load(Relaxed) {
                 ui.label("Отмена…");
             } else if ui.button("Отменить").clicked() {
                 r.cancel.store(true, Relaxed);
             }
+            self.show_results(ui, sampler);
             return;
         }
         if m.separation() {
@@ -349,29 +531,57 @@ impl Models {
                 .color(MUTED),
             );
         } else {
-            ui.label("Описание");
+            let (label, hint) = match self.task {
+                Kind::Vocal => (
+                    "Характер голоса и стиль",
+                    "Soft alto, airy harmonies, intimate soul…",
+                ),
+                Kind::Sample => (
+                    "Звук и фактура",
+                    "Dry snare hit, short tail, tape saturation…",
+                ),
+                _ => ("Описание музыки", "Warm piano, deep bass, broken beat…"),
+            };
+            ui.label(label);
             ui.add(
                 egui::TextEdit::multiline(&mut self.prompt)
-                    .desired_rows(4)
+                    .desired_rows(3)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Warm piano, deep bass, broken beat…"),
+                    .hint_text(hint),
             );
-            if m.vocals() {
+            if self.task == Kind::Vocal {
                 ui.label("Текст песни");
                 ui.add(
                     egui::TextEdit::multiline(&mut self.lyrics)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Пусто для инструментала"),
+                        .hint_text("[Verse]\nСлова куплета…\n[Chorus]"),
                 );
+                ui.checkbox(&mut self.isolate, "Выделить вокал · HTDemucs");
+            }
+            if self.task != Kind::Sample {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.use_bars, true, "Такты");
+                    ui.selectable_value(&mut self.use_bars, false, "Секунды");
+                    ui.colored_label(MUTED, format!("{:.1} BPM", sampler.rack.bpm()));
+                });
             }
             ui.horizontal(|ui| {
-                ui.label("Длительность");
-                ui.add(egui::Slider::new(&mut self.seconds, 1..=m.max_seconds()).suffix(" с"));
+                if self.use_bars && self.task != Kind::Sample {
+                    ui.label("Тактов");
+                    ui.add(egui::DragValue::new(&mut self.bars).range(1..=128));
+                    let sec = (self.bars as f64 * 240. / sampler.rack.bpm()).round();
+                    ui.colored_label(MUTED, format!("≈ {sec:.0} с"));
+                } else {
+                    ui.label("Длина");
+                    ui.add(egui::Slider::new(&mut self.seconds, 1..=m.max_seconds()).suffix(" с"));
+                }
             });
         }
         if !m.separation() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Дубли");
+                ui.add(egui::DragValue::new(&mut self.takes).range(1..=4));
                 ui.label("Seed");
                 ui.add(egui::DragValue::new(&mut self.seed));
                 if ui.button("Новый").clicked() {
@@ -386,35 +596,36 @@ impl Models {
                 ui.selectable_value(&mut self.cpu, true, "CPU");
             });
         }
-        let req = Request {
-            id: m.id.into(),
-            prompt: if m.native_rust() || m.separation() {
-                String::new()
-            } else {
-                self.prompt.clone()
-            },
-            lyrics: if m.vocals() {
-                self.lyrics.clone()
-            } else {
-                String::new()
-            },
-            seed: self.seed,
-            bpm: sampler.rack.bpm(),
-            seconds: self.seconds,
-            cpu: self.cpu,
-            input: if m.separation() {
-                self.input.clone().or_else(|| sampler.source.clone())
-            } else {
-                None
-            },
+        let timed = !m.separation() && !m.native_rust();
+        let bars = timed && self.task != Kind::Sample && self.use_bars;
+        let req = Create {
+            kind: self.task,
+            model: Some(m.id.into()),
+            prompt: timed.then(|| self.prompt.clone()),
+            lyrics: (self.task == Kind::Vocal).then(|| self.lyrics.clone()),
+            clip: None,
+            seed: (!m.separation()).then_some(self.seed),
+            seconds: (timed && !bars).then_some(self.seconds),
+            bars: bars.then_some(self.bars),
+            takes: (!m.separation()).then_some(self.takes),
+            isolate: self.task == Kind::Vocal && self.isolate,
         };
-        let validation = req.validate();
+        let input = if m.separation() {
+            self.input.clone().or_else(|| sampler.source.clone())
+        } else {
+            None
+        };
+        let validation = Batch::plan(&req, &self.installed, input, sampler.rack.bpm(), self.cpu);
         let label = if m.separation() {
             "Разделить на стемы"
         } else if m.native_rust() {
             "Создать мелодию"
+        } else if self.task == Kind::Vocal {
+            "Создать вокал"
+        } else if self.task == Kind::Sample {
+            "Создать семпл"
         } else {
-            "Сгенерировать WAV"
+            "Создать музыку"
         };
         if ui
             .add_enabled(
@@ -425,49 +636,87 @@ impl Models {
                 "Сначала загрузите веса".into()
             } else {
                 validation
+                    .as_ref()
                     .err()
                     .map_or_else(|| "Установите audio.cpp".into(), |e| e.to_string())
             })
             .clicked()
+            && let Ok(batch) = validation
         {
-            self.start(Some(req), None);
+            self.start(Some(batch), None);
         }
         if let Some(err) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, err);
         }
-        if !self.output.files.is_empty() {
+        self.show_results(ui, sampler);
+    }
+    fn show_results(&mut self, ui: &mut Ui, sampler: &mut Sampler) {
+        if !self.results.is_empty() {
             ui.separator();
-            ui.colored_label(MINT, "Готово   ·   WAV в библиотеке");
-            for path in &self.output.files {
-                if ui
-                    .button(path.file_name().unwrap().to_string_lossy())
-                    .clicked()
-                    && sampler.loading.is_none()
-                {
-                    sampler.load(Some(path.clone()));
-                }
-            }
+            ui.horizontal(|ui| {
+                ui.colored_label(MINT, "В Playlist");
+                ui.label("Такт");
+                ui.add(egui::DragValue::new(&mut self.bar).range(1..=1024));
+            });
         }
-        if let Some(abc) = &self.output.abc {
-            ui.monospace(abc);
-            if ui.button("Копировать ABC").clicked() {
-                ui.ctx().copy_text(abc.clone())
-            }
-            if ui
-                .add_enabled(
-                    sampler.rack.selected_channel().is_some(),
-                    egui::Button::new("Заменить ноты в Piano Roll"),
-                )
-                .on_hover_text("Выбранный канал · отмена по Ctrl+Z")
-                .clicked()
-            {
-                match sampler.rack.apply_abc(abc, &mut sampler.engine) {
-                    Ok(_) => {
-                        sampler.editor_tab = EditorTab::PianoRoll;
-                        sampler.rack.piano_mut().import_open = false;
-                        sampler.error = None;
+        for take in &self.results {
+            ui.colored_label(
+                MUTED,
+                format!("Дубль {}   ·   Seed {}", take.index, take.seed),
+            );
+            for path in &take.output.files {
+                let name = path.file_name().unwrap().to_string_lossy();
+                ui.horizontal(|ui| {
+                    let vocal = name.ends_with("-vocals.wav");
+                    let label = if vocal { "Вокал" } else { &name };
+                    if ui
+                        .add_sized(
+                            [ui.available_width() - 51., 28.],
+                            egui::Button::new(label).truncate(),
+                        )
+                        .on_hover_text(format!("Загрузить в семплер · {name}"))
+                        .clicked()
+                        && sampler.loading.is_none()
+                    {
+                        sampler.load(Some(path.clone()));
                     }
-                    Err(e) => sampler.error = Some(e),
+                    if ui
+                        .button("+")
+                        .on_hover_text("Добавить на новую дорожку Playlist")
+                        .clicked()
+                    {
+                        self.place = Some(Place {
+                            name: Some(name.into_owned()),
+                            bar: self.bar,
+                            beat: None,
+                            lane: None,
+                            pattern: None,
+                            gain_db: None,
+                        });
+                    }
+                });
+            }
+            if let Some(abc) = &take.output.abc {
+                ui.monospace(abc);
+                if ui.button("Копировать ABC").clicked() {
+                    ui.ctx().copy_text(abc.clone())
+                }
+                if ui
+                    .add_enabled(
+                        sampler.rack.selected_channel().is_some(),
+                        egui::Button::new("Заменить ноты в Piano Roll"),
+                    )
+                    .on_hover_text("Выбранный канал · отмена по Ctrl+Z")
+                    .clicked()
+                {
+                    match sampler.rack.apply_abc(abc, &mut sampler.engine) {
+                        Ok(_) => {
+                            sampler.editor_tab = EditorTab::PianoRoll;
+                            sampler.rack.piano_mut().import_open = false;
+                            sampler.error = None;
+                        }
+                        Err(e) => sampler.error = Some(e),
+                    }
                 }
             }
         }

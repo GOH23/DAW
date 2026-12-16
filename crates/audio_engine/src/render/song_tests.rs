@@ -17,6 +17,7 @@ fn audio(start: u64, offset_frames: u64) -> Placement {
         source: ClipSource::Audio {
             asset: AssetId(8),
             offset_frames,
+            gain_db: 0,
             insert: MASTER,
         },
     }
@@ -225,4 +226,23 @@ fn explicit_first_bar_has_the_same_attack_on_every_pass() {
     let output = render(plan, BEAT * 2);
     assert_eq!(&output[..BEAT], &output[BEAT..]);
     assert_eq!(output[FADE / 2], [0.3; 2]);
+}
+
+#[test]
+fn same_wav_with_per_clip_gain_is_attenuated_before_summing() {
+    let mut p = project();
+    let assets = BTreeMap::from([(AssetId(8), pcm(vec![[0.8, -0.8]; BEAT]))]);
+    let first = audio(0, 0);
+    let mut quiet = audio(0, 0);
+    let ClipSource::Audio { gain_db, .. } = &mut quiet.source else {
+        unreachable!()
+    };
+    *gain_db = -20;
+    p.playlist.place(None, 0, first).unwrap();
+    p.playlist.place(None, 1, quiet).unwrap();
+    let plan = Plan::compile_song(&p, &Rack::new(), &assets, RATE).unwrap();
+    let mix = render(plan, 300);
+    assert!((mix[200][0] - 0.88).abs() < 1e-6);
+    assert!((mix[200][1] + 0.88).abs() < 1e-6);
+    assert_eq!(assets[&AssetId(8)].frames()[200], [0.8, -0.8]);
 }

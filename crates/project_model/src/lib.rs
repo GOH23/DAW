@@ -71,6 +71,8 @@ pub enum ClipSource {
     Audio {
         asset: AssetId,
         offset_frames: u64,
+        /// Non-destructive trim in dB, -48..=0. Zero keeps source amplitude.
+        gain_db: i8,
         insert: InsertId,
     },
 }
@@ -366,8 +368,11 @@ mod tests {
                             ClipSource::Audio {
                                 asset,
                                 offset_frames,
+                                gain_db,
                                 insert,
-                            } => format!("audio:{}:{offset_frames}:{}", asset.0, insert.0),
+                            } => {
+                                format!("audio:{}:{offset_frames}:{}:{gain_db}", asset.0, insert.0)
+                            }
                         };
                         (clip.start, clip.length, source)
                     })
@@ -427,6 +432,7 @@ mod tests {
                         source: ClipSource::Audio {
                             asset: AssetId(4),
                             offset_frames: 0,
+                            gain_db: 0,
                             insert: InsertId(2),
                         },
                     }],
@@ -592,6 +598,7 @@ mod tests {
                     source: ClipSource::Audio {
                         asset: AssetId(9),
                         offset_frames: 12,
+                        gain_db: 0,
                         insert: InsertId(9),
                     },
                 },
@@ -790,6 +797,7 @@ mod tests {
                 source: ClipSource::Audio {
                     asset: AssetId(2),
                     offset_frames: 0,
+                    gain_db: 0,
                     insert: InsertId(7),
                 },
             }],

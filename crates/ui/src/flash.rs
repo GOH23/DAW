@@ -53,6 +53,15 @@ impl Default for FlashPanel {
 }
 
 impl FlashPanel {
+    pub fn output(&self) -> Option<&str> {
+        self.last_clip.as_deref()
+    }
+    pub fn can_cancel(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.cancel.is_some())
+    }
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
     pub fn status(&self) -> Value {
         json!({"model": ai_bridge::flash::MODEL, "port":self.port, "state":self.state,
             "message": self.message, "progress": self.progress, "output": self.last_clip})

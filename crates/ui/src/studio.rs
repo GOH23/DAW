@@ -1,10 +1,12 @@
 use super::{
     INK, MINT, MUTED, Sampler,
+    activity::{self, Activity},
     agents::Agents,
     design::{self, PALETTE, SIDE},
     factory,
     flash::FlashPanel,
     models::Models,
+    placement::{self, Inserts},
     tab_button,
 };
 use anyhow::{Context, Result, ensure};
@@ -23,6 +25,10 @@ pub struct Studio {
     right: bool,
     search: String,
     remote: Option<Remote>,
+    activity: Activity,
+    inserts: Inserts,
+    flash_bar: u32,
+    auto_control: bool,
     library: Vec<String>,
     notice: Option<String>,
 }
@@ -46,11 +52,15 @@ impl Studio {
             right: true,
             search: String::new(),
             remote: None,
+            activity: Activity::default(),
+            inserts: Inserts::default(),
+            flash_bar: 1,
+            auto_control: studio_control::home().is_ok_and(|dir| dir.join("start-mcp").is_file()),
             library: Vec::new(),
             notice: None,
         };
         studio.refresh();
-        if control {
+        if control || studio.auto_control {
             studio.enable();
         }
         studio
@@ -60,9 +70,29 @@ impl Studio {
         match Remote::enable() {
             Ok(remote) => {
                 self.remote = Some(remote);
+                self.activity
+                    .record("DAW", "Сервер MCP запущен", "Локальный сеанс", false);
                 self.notice = None;
             }
             Err(err) => self.notice = Some(err.to_string()),
+        }
+    }
+
+    fn remember_control(&mut self, value: bool) {
+        let save = || -> Result<()> {
+            let flag = studio_control::home()?.join("start-mcp");
+            if value {
+                std::fs::File::create_new(flag)?;
+            } else if let Err(e) = std::fs::remove_file(flag)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+            Ok(())
+        };
+        match save() {
+            Ok(()) => self.auto_control = value,
+            Err(e) => self.notice = Some(format!("Не удалось изменить автозапуск MCP · {e}")),
         }
     }
 
@@ -73,10 +103,23 @@ impl Studio {
         }
     }
 
-    fn dispatch(&mut self, command: Command) -> Result<Value> {
+    fn dispatch(&mut self, command: Command, client: &str) -> Result<Value> {
         let s = &mut self.sampler;
         let engine = s.engine.as_ref().filter(|e| !e.failed());
         match command {
+            Command::Arrangement(page) => {
+                return Ok(placement::arrangement(s, page.offset.unwrap_or_default()));
+            }
+            Command::Place(req) => return self.inserts.start(req, s, &self.library, Some(client)),
+            Command::Create(req) => {
+                let input = req
+                    .clip
+                    .as_ref()
+                    .map(|name| placement::library_path(&self.library, name))
+                    .transpose()?;
+                let id = self.models.create(&req, input, s.rack.bpm())?;
+                return Ok(json!({"accepted":true,"id":id,"native":self.models.status()}));
+            }
             Command::Status => {
                 return Ok(json!({
                     "audio": engine.map(|e| {
@@ -111,6 +154,7 @@ impl Studio {
                         })).collect::<Vec<_>>(),
                     },
                     "native":self.models.status(),
+                    "placement":self.inserts.status,
                 }));
             }
             Command::Clips => {
@@ -120,11 +164,7 @@ impl Studio {
             Command::Open { name } => {
                 ensure!(engine.is_some(), "Нет аудиовыхода");
                 ensure!(s.loading.is_none(), "Идёт загрузка WAV");
-                let path = studio_control::home()?.join("audio").join(&name);
-                ensure!(
-                    self.library.contains(&name) && path.symlink_metadata()?.is_file(),
-                    "Выберите WAV из daw_clips"
-                );
+                let path = placement::library_path(&self.library, &name)?;
                 s.load(Some(path));
             }
             Command::Transport(req) => {
@@ -159,18 +199,12 @@ impl Studio {
                 }
             }
             Command::NativeRender(request) => {
-                let input = match request.clip {
-                    Some(name) => {
-                        let path = studio_control::home()?.join("audio").join(&name);
-                        ensure!(
-                            self.library.contains(&name) && path.symlink_metadata()?.is_file(),
-                            "Укажите имя WAV из daw_clips"
-                        );
-                        Some(path)
-                    }
-                    None => None,
-                };
-                self.models.render_remote(native_audio::Request {
+                let input = request
+                    .clip
+                    .as_ref()
+                    .map(|name| placement::library_path(&self.library, name))
+                    .transpose()?;
+                let id = self.models.render_remote(native_audio::Request {
                     id: request.model,
                     input,
                     prompt: request.prompt.unwrap_or_default(),
@@ -180,7 +214,7 @@ impl Studio {
                     bpm: s.rack.bpm(),
                     cpu: self.models.cpu(),
                 })?;
-                self.notice = Some("Локальная генерация · Студия ИИ · Модели".into());
+                return Ok(json!({"accepted":true,"id":id}));
             }
             Command::NativeCancel => self.models.cancel_render()?,
             Command::Check => self.flash.submit(None, false)?,
@@ -192,6 +226,16 @@ impl Studio {
 
     fn update(&mut self) {
         self.sampler.poll();
+        if let Some((client, result)) = self.inserts.poll(&mut self.sampler) {
+            match result {
+                Ok(msg) => self.activity.record(&client, "Клип добавлен", &msg, false),
+                Err(err) => {
+                    self.activity
+                        .record(&client, "Вставка отменена", &err.to_string(), true)
+                }
+            }
+        }
+        let was_running = self.flash.busy();
         if let Some(path) = self.flash.poll() {
             self.refresh();
             // Never interrupt a playing or currently loading clip for an AI
@@ -205,21 +249,146 @@ impl Studio {
                     Some("Новый WAV в библиотеке. Выберите его для прослушивания.".into());
             }
         }
+        if was_running && !self.flash.busy() {
+            let status = self.flash.status();
+            self.activity.record(
+                "ACE API",
+                status["message"].as_str().unwrap_or("Готово"),
+                status["output"].as_str().unwrap_or(""),
+                status["state"] == "failed",
+            );
+        }
         if let Some(result) = self.models.poll() {
             if result.is_ok() {
                 self.refresh();
             }
-            self.notice = Some(result.unwrap_or_else(|e| e));
+            let error = result.is_err();
+            let text = result.unwrap_or_else(|e| e);
+            self.activity.record(
+                "Модели",
+                if error {
+                    "Рендер остановлен"
+                } else {
+                    "Задача модели"
+                },
+                &text,
+                error,
+            );
+            self.notice = Some(text);
         }
         self.agents.poll();
+        self.activity.clients(
+            self.remote
+                .as_ref()
+                .map(Remote::clients)
+                .unwrap_or_default(),
+        );
         for _ in 0..8 {
             let Some(call) = self.remote.as_mut().and_then(|r| r.inbox.try_recv().ok()) else {
                 break;
             };
             if !call.reply.is_closed() {
-                let result = self.dispatch(call.command).map_err(|err| err.to_string());
+                let (title, mut detail) = activity::describe(&call.command);
+                let inspected = matches!(
+                    call.command,
+                    Command::Status | Command::Clips | Command::Arrangement(_)
+                );
+                let result = self
+                    .dispatch(call.command, &call.client)
+                    .map_err(|err| err.to_string());
+                if let Err(message) = &result {
+                    detail = format!("{message} · {detail}");
+                }
+                self.activity
+                    .record(&call.client, title, &detail, result.is_err());
+                if !inspected {
+                    self.notice = None;
+                }
+
                 let _ = call.reply.send(result);
             }
+        }
+    }
+
+    fn remote_panel(&mut self, ui: &mut Ui) {
+        let mut enabled = self.remote.is_some();
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut enabled, "Сервер MCP").changed() {
+                if enabled {
+                    self.enable();
+                } else {
+                    self.remote = None;
+                    self.inserts.revoke();
+                    self.activity.record("DAW", "Доступ отключён", "", false);
+                    if self.auto_control {
+                        self.remember_control(false)
+                    }
+                }
+            }
+            ui.colored_label(MUTED, "Только локально");
+        });
+        if self.remote.is_some() {
+            self.activity.connections(ui);
+        } else {
+            ui.colored_label(MUTED,"При включении клиенты вашего пользователя смогут управлять звуком, читать библиотеку, запускать модели и добавлять клипы.");
+        }
+        if self.remote.is_some() || self.auto_control {
+            let mut automatic = self.auto_control;
+            if ui
+                .checkbox(&mut automatic, "Запускать MCP вместе с DAW")
+                .changed()
+            {
+                self.remember_control(automatic)
+            }
+        }
+        if let Some(label) = self.models.progress() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(label);
+                if ui.small_button("Отмена").clicked() {
+                    self.models.cancel_task();
+                }
+            });
+        }
+        if self.flash.busy() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(
+                    self.flash.status()["message"]
+                        .as_str()
+                        .unwrap_or("ACE Music"),
+                );
+                if self.flash.can_cancel() && ui.small_button("Отменить ACE").clicked() {
+                    let _ = self.flash.cancel();
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            for (i, label) in ["Журнал", "Запрос", "Подключить"].iter().enumerate()
+            {
+                ui.selectable_value(&mut self.activity.tab, i, *label);
+            }
+        });
+        ui.separator();
+    }
+
+    fn flash_panel(&mut self, ui: &mut Ui) {
+        self.flash.show(ui);
+        if let Some(name) = self.flash.output() {
+            ui.horizontal(|ui| {
+                ui.label("Такт");
+                ui.add(egui::DragValue::new(&mut self.flash_bar).range(1..=1024));
+                if ui.button("+ В Playlist").clicked() {
+                    self.models.place = Some(studio_control::Place {
+                        name: Some(name.into()),
+                        bar: self.flash_bar,
+                        beat: None,
+                        lane: None,
+                        pattern: None,
+                        gain_db: None,
+                    });
+                }
+            });
         }
     }
 
@@ -241,30 +410,33 @@ impl Studio {
             }
         });
         ui.separator();
+        if self.pane == 2 {
+            self.remote_panel(ui);
+        }
         egui::ScrollArea::vertical()
-            .id_salt(("ai", self.pane))
-            .auto_shrink([false,false])
+            .id_salt(("ai", self.pane, self.activity.tab))
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.spacing_mut().item_spacing = egui::vec2(7.,10.);
+                ui.spacing_mut().item_spacing = egui::vec2(7., 10.);
                 match self.pane {
                     0 => self.models.show(ui, &mut self.sampler),
-                    1 => self.flash.show(ui),
-                    _ => {
-                        let mut enabled = self.remote.is_some();
-                        if ui.checkbox(&mut enabled, "Разрешить управление DAW").changed() {
-                            if enabled {
-                                self.enable();
-                            } else {
-                                self.remote = None;
-                            }
-                        }
-                        let hint = "Локальные клиенты получат доступ к воспроизведению, библиотеке и генерации.";
-                        ui.colored_label(MUTED, hint);
-                        self.agents.show(ui, self.remote.is_some());
-                    }
+                    1 => self.flash_panel(ui),
+                    _ if self.activity.tab == 0 => self.activity.show(ui),
+                    _ => self
+                        .agents
+                        .show(ui, self.remote.is_some(), self.activity.tab == 2),
                 }
             });
+        if let Some(req) = self.models.place.take() {
+            match self
+                .inserts
+                .start(req, &mut self.sampler, &self.library, None)
+            {
+                Ok(_) => self.notice = None,
+                Err(err) => self.notice = Some(err.to_string()),
+            }
+        }
     }
 
     fn clips(&mut self, ui: &mut Ui) {
@@ -375,7 +547,17 @@ impl Studio {
                 ui.colored_label(super::ACCENT, "Нет вывода");
             }
             ui.separator();
-            if let Some(msg) = self.sampler.error.as_ref().or(self.notice.as_ref()) {
+            if self.remote.is_some() {
+                if ui.selectable_label(self.right && self.pane==2 && self.activity.tab==0,"MCP").on_hover_text("Журнал действий").clicked(){
+                    self.right=true;
+                    self.pane=2;
+                    self.activity.tab=0;
+                }
+                ui.separator();
+            }
+            let progress=self.models.progress();
+            let event=self.remote.as_ref().and_then(|_|self.activity.latest());
+            if let Some(msg) = self.sampler.error.as_ref().or(progress.as_ref()).or(self.notice.as_ref()).or(event.as_ref()) {
                 let color = if self.sampler.error.is_some() {
                     egui::Color32::LIGHT_RED
                 } else {

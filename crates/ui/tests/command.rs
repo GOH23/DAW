@@ -37,7 +37,10 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 14);
+    for name in ["daw_create", "daw_place", "daw_arrangement"] {
+        assert!(tools.iter().any(|t| t["name"] == name));
+    }
     assert!(tools.iter().any(|t| t["name"] == "daw_transport"));
     assert!(tools.iter().any(|t| t["name"] == "daw_native_render"
         && t["inputSchema"]["properties"]["model"]["type"] == "string"));
@@ -121,4 +124,31 @@ fn catalog_and_invalid_offline_import_need_no_gui_or_network() {
         0
     );
     assert!(!dir.path().join("audio").exists());
+}
+
+#[test]
+fn cli_rejects_ambiguous_music_requests_before_connecting() {
+    let root = tempfile::tempdir().unwrap();
+    for args in [
+        &["ctl", "place", "--bar", "1"][..],
+        &[
+            "ctl",
+            "place",
+            "--bar",
+            "1",
+            "--pattern",
+            "1",
+            "--name",
+            "test.wav",
+        ],
+        &["ctl", "create", "music", "--seconds", "4", "--bars", "2"],
+    ] {
+        let result = Command::new(EXE)
+            .env("DAW_HOME", root.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+    }
+    assert!(root.path().read_dir().unwrap().next().is_none());
 }

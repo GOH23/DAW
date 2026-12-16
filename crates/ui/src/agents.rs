@@ -34,9 +34,7 @@ impl Agents {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, enabled: bool) {
-        ui.separator();
-        ui.label(RichText::new("Ассистент").size(21.).color(INK));
+    pub fn show(&mut self, ui: &mut Ui, enabled: bool, config: bool) {
         ui.add_enabled_ui(self.job.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for client in Profile::ALL {
@@ -48,13 +46,22 @@ impl Agents {
                     }
                 }
             });
+            if config {
+                return;
+            }
             ui.add(
                 egui::TextEdit::multiline(&mut self.prompt)
                     .desired_width(f32::INFINITY)
                     .desired_rows(4)
-                    .hint_text("Например, создай 15 секунд джаза с басом на 96 BPM"),
+                    .hint_text(
+                        "Создай два дубля мелодии и добавь первый в Playlist с третьего такта.",
+                    ),
             );
         });
+        if config {
+            self.connection(ui);
+            return;
+        }
         ui.label(RichText::new("Запрос и ответы MCP могут уйти провайдеру выбранного CLI. Нужна авторизация в нём.").color(MUTED));
         if let Some((handle, _)) = &self.job {
             ui.spinner();
@@ -88,13 +95,16 @@ impl Agents {
         if !self.result.is_empty() {
             ui.label(&self.result);
         }
-        ui.separator();
+    }
+    fn connection(&mut self, ui: &mut Ui) {
         ui.label(
             RichText::new("Подключить внешний клиент")
                 .color(INK)
                 .size(16.),
         );
-        ui.label(self.client.destination());
+        ui.label("1. Включите сервер MCP в студии.");
+        ui.label("2. Добавьте конфигурацию в файл клиента.");
+        ui.monospace(self.client.destination());
         if ui.button("Скопировать конфигурацию").clicked() {
             match self.client.config() {
                 Ok(config) => {
@@ -104,6 +114,7 @@ impl Agents {
                 Err(err) => self.result = err.to_string(),
             }
         }
+        ui.label("3. Перезапустите CLI или переподключите MCP. Откройте «Журнал» для наблюдения.");
         ui.colored_label(
             MINT,
             if self.copied {

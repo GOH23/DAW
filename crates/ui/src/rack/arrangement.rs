@@ -347,6 +347,33 @@ impl ChannelRack {
         result
     }
 
+    /// Commit a clip and an optional new lane together. A failed
+    /// publication must not leave an empty lane or an orphan PCM buffer.
+    pub fn insert_clip(
+        &mut self,
+        lane: Option<usize>,
+        label: String,
+        clip: Placement,
+        transport: &mut dyn RackTransport,
+    ) -> Result<usize, String> {
+        if let Some(lane) = lane {
+            self.place(None, lane, clip, transport)?;
+            return Ok(lane);
+        }
+        let lane = self.playlist().lanes.len();
+        let result = self.edit_playlist(transport, |list| {
+            if clip.end().is_none_or(|t| t > 1024 * BAR_TICKS) {
+                return Err("Предел Playlist — 1024 такта");
+            }
+            list.add_lane(label);
+            list.place(None, lane, clip).map(Some)
+        });
+        if result.is_err() {
+            self.collect_audio()
+        }
+        result.map(|()| lane)
+    }
+
     pub fn delete_clip(
         &mut self,
         slot: Slot,

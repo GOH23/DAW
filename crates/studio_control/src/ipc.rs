@@ -6,11 +6,17 @@ use interprocess::local_socket::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, oneshot},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use uuid::Uuid;
@@ -19,13 +25,17 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const DISCONNECTED: &str = "Откройте DAW и включите управление MCP / CLI";
 type Reply = Result<Value, String>;
 
+pub(crate) type Clients = Arc<Mutex<BTreeMap<Uuid, String>>>;
+
 pub struct Call {
+    pub client: String,
     pub command: Command,
     pub reply: oneshot::Sender<Reply>,
 }
 
 pub struct Remote {
     pub inbox: mpsc::Receiver<Call>,
+    clients: Clients,
     worker: JoinHandle<()>,
     address: PathBuf,
     _lock: fs::File,
@@ -43,6 +53,10 @@ impl Remote {
     /// snippet never contains either one. Only the GUI owns the control queue.
     pub fn enable() -> Result<Self> {
         Self::bind(home()?.join("run"))
+    }
+
+    pub fn clients(&self) -> Vec<String> {
+        self.clients.lock().unwrap().values().cloned().collect()
     }
 
     fn bind(dir: PathBuf) -> Result<Self> {
@@ -63,21 +77,37 @@ impl Remote {
         let address = dir.join("session");
         fs::write(&address, format!("{name}\n{token}"))?;
         let (tx, inbox) = mpsc::channel(16);
+        let clients = Clients::default();
+        let connected = clients.clone();
         let worker = tokio::spawn(async move {
-            while let Ok(mut conn) = listener.accept().await {
-                let exchange = async {
-                    let (key, command): (String, Command) = read(&mut conn).await?;
-                    ensure!(key == token, "Unauthorized");
-                    let (reply, result) = oneshot::channel();
-                    tx.try_send(Call { command, reply })
-                        .map_err(|_| anyhow::anyhow!("Busy"))?;
-                    write(&mut conn, &result.await?).await
-                };
-                let _ = timeout(TIMEOUT, exchange).await;
+            // Each authenticated MCP connection lives inside the app. Dropping
+            // this JoinSet on revocation cancels the sessions, including idle ones.
+            let mut tasks = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = tasks.join_next(), if !tasks.is_empty() => {},
+                    accepted = listener.accept(), if tasks.len() < 32 => {
+                        let Ok(mut conn) = accepted else { break };
+                        let (token, queue, clients) = (token.clone(), tx.clone(), connected.clone());
+                        tasks.spawn(async move {
+                            // Existing CLI frames carry the command. A null command
+                            // switches the same authenticated pipe to MCP JSON-RPC.
+                            let Ok(Ok((key,command))) = timeout(TIMEOUT,read::<(String,Option<Command>)>(&mut conn)).await else {return};
+                            if key != token {return}
+                            if let Some(command)=command {
+                                let result=submit(&queue,"CLI".into(), command).await;
+                                let _=timeout(TIMEOUT,write(&mut conn,&result)).await;
+                            } else {
+                                let _=super::mcp::host(conn,queue,clients).await;
+                            }
+                        });
+                    }
+                }
             }
         });
         Ok(Self {
             inbox,
+            clients,
             worker,
             address,
             _lock: lock,
@@ -89,16 +119,36 @@ pub async fn call(command: Command) -> Result<Value> {
     request(home()?.join("run/session"), command).await
 }
 
+pub(crate) async fn submit(queue: &mpsc::Sender<Call>, client: String, command: Command) -> Reply {
+    let (reply, result) = oneshot::channel();
+    queue
+        .try_send(Call {
+            client,
+            command,
+            reply,
+        })
+        .map_err(|_| "Очередь DAW недоступна".to_owned())?;
+    timeout(TIMEOUT, result)
+        .await
+        .map_err(|_| "DAW не ответила за 5 секунд".to_owned())?
+        .map_err(|_| DISCONNECTED.to_owned())?
+}
+
+pub(crate) async fn connect(path: PathBuf, command: Option<Command>) -> Result<Stream> {
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .context(DISCONNECTED)?;
+    let (name, token) = text.split_once('\n').context(DISCONNECTED)?;
+    let mut conn = Stream::connect(name.to_ns_name::<GenericNamespaced>()?)
+        .await
+        .context(DISCONNECTED)?;
+    write(&mut conn, &(token, command)).await?;
+    Ok(conn)
+}
+
 async fn request(path: PathBuf, command: Command) -> Result<Value> {
     let exchange = async {
-        let text = tokio::fs::read_to_string(path)
-            .await
-            .context(DISCONNECTED)?;
-        let (name, token) = text.split_once('\n').context(DISCONNECTED)?;
-        let mut conn = Stream::connect(name.to_ns_name::<GenericNamespaced>()?)
-            .await
-            .context(DISCONNECTED)?;
-        write(&mut conn, &(token, command)).await?;
+        let mut conn = connect(path, Some(command)).await?;
         let reply: Reply = read(&mut conn).await?;
         reply.map_err(anyhow::Error::msg)
     };
@@ -161,5 +211,70 @@ mod tests {
                 .is_err()
         );
         assert!(remote.inbox.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn studio_hosts_mcp_and_revokes_open_streams() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let root = tempfile::tempdir().unwrap();
+        let mut remote = Remote::bind(root.path().join("run")).unwrap();
+        let mut stream = BufReader::new(connect(remote.address.clone(), None).await.unwrap());
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"Test CLI","version":"1"}}});
+        stream
+            .write_all(format!("{init}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        timeout(TIMEOUT, stream.read_line(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap()["result"]["serverInfo"]["name"],
+            "daw"
+        );
+        let done = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        let place = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"daw_place","arguments":{"pattern":1,"bar":3}}});
+        stream
+            .write_all(format!("{done}\n{place}\n").as_bytes())
+            .await
+            .unwrap();
+        let incoming = timeout(TIMEOUT, remote.inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(remote.clients(), ["Test CLI"]);
+        assert_eq!(incoming.client, "Test CLI");
+        assert!(matches!(
+            incoming.command,
+            Command::Place(crate::Place {
+                bar: 3,
+                pattern: Some(1),
+                ..
+            })
+        ));
+        incoming.reply.send(Ok(json!({"accepted":true}))).unwrap();
+        reply.clear();
+        timeout(TIMEOUT, stream.read_line(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap()["result"]["structuredContent"]["accepted"],
+            true
+        );
+        // An idle MCP session must not block a second terminal.
+        let other = tokio::spawn(request(remote.address.clone(), Command::Status));
+        let incoming = timeout(TIMEOUT, remote.inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.client, "CLI");
+        incoming.reply.send(Ok(json!({"playing":false}))).unwrap();
+        assert_eq!(other.await.unwrap().unwrap()["playing"], false);
+        drop(remote);
+        let eof = timeout(TIMEOUT, stream.read_u8()).await.unwrap();
+        assert!(eof.is_err());
     }
 }

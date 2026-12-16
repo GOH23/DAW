@@ -38,6 +38,7 @@ pub struct Timeline {
     grid: Tick,
     pin: bool,
     follow: bool,
+    reveal: Option<usize>,
 }
 
 impl Default for Timeline {
@@ -51,6 +52,7 @@ impl Default for Timeline {
             grid: PPQ,
             pin: true,
             follow: true,
+            reveal: None,
         }
     }
 }
@@ -138,6 +140,12 @@ impl Scale {
 }
 
 impl Timeline {
+    pub fn reveal(&mut self, tick: Tick, lane: usize) {
+        self.pattern_focus = false;
+        self.first = tick / (self.bars * BAR_TICKS) * self.bars * BAR_TICKS;
+        self.reveal = Some(lane);
+    }
+
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -395,6 +403,7 @@ impl Sampler {
                 ClipSource::Audio {
                     asset,
                     offset_frames: 0,
+                    gain_db: 0,
                     insert: MASTER,
                 },
                 length,
@@ -513,6 +522,15 @@ impl Sampler {
                             vec2(width, self.rack.playlist().lanes.len() as f32 * lane_height),
                             Sense::click_and_drag(),
                         );
+                        if let Some(lane) = self.timeline.reveal.take() {
+                            ui.scroll_to_rect(
+                                Rect::from_min_size(
+                                    canvas.min + vec2(0., lane as f32 * lane_height),
+                                    vec2(width, lane_height),
+                                ),
+                                None,
+                            );
+                        }
                         self.draw_lanes(ui, canvas, lane_height, scale, hit);
                         ruler_bottom = canvas.bottom().min(ui.clip_rect().bottom());
                     });
@@ -540,6 +558,9 @@ impl Sampler {
         let slot = self.rack.selection();
         let selected = slot.and_then(|s| self.rack.playlist().clip(s));
         let pattern = selected.is_some_and(|p| matches!(p.source, ClipSource::Pattern { .. }));
+        let wav = selected
+            .filter(|p| matches!(p.source, ClipSource::Audio { .. }))
+            .cloned();
         let hint = selected
             .map(|p| {
                 format!(
@@ -581,7 +602,25 @@ impl Sampler {
                 self.timeline.pattern_focus = false;
                 self.error = duplicate(&mut self.rack, s, &mut self.engine).err()
             }
-            if ui
+            if let (Some(s), Some(mut p)) = (slot, wav)
+                && let ClipSource::Audio { gain_db, .. } = &mut p.source
+            {
+                let before = *gain_db;
+                egui::ComboBox::from_id_salt("clip-trim-db")
+                    .width(100.)
+                    .selected_text(format!("{} дБ", gain_db))
+                    .show_ui(ui, |ui| {
+                        for db in [0, -1, -3, -6, -9, -12, -15, -18, -24, -36, -48] {
+                            ui.selectable_value(gain_db, db, format!("{db} дБ"));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Уровень этого клипа WAV");
+                if *gain_db != before {
+                    self.timeline.pattern_focus = false;
+                    self.error = self.rack.place(Some(s), s.lane, p, &mut self.engine).err();
+                }
+            } else if ui
                 .add_enabled(pattern, Button::new("Независимый"))
                 .on_hover_text("Сделать независимым · создать новый паттерн для этого клипа")
                 .clicked()
@@ -663,6 +702,7 @@ impl Sampler {
             let source = ClipSource::Audio {
                 asset,
                 offset_frames: 0,
+                gain_db: 0,
                 insert: MASTER,
             };
             self.error = self
@@ -926,6 +966,7 @@ mod tests {
             source: ClipSource::Audio {
                 asset,
                 offset_frames: 0,
+                gain_db: 0,
                 insert: MASTER,
             },
         };

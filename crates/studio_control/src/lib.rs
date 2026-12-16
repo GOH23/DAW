@@ -67,11 +67,98 @@ pub struct Transport {
     pub bar: Option<u32>,
 }
 
+#[derive(
+    Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, clap::ValueEnum, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Music,
+    Sample,
+    Vocal,
+    Melody,
+    Stems,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Create {
+    /// Music = instrumental, sample = one-shot SFX, vocal = sung lyrics, melody = one-bar WAV + ABC, stems = split a mix.
+    #[arg(value_enum)]
+    pub kind: Kind,
+    /// Optional compatible installed model. Defaults to automatic selection.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Style and instruments, sound description or vocal character. Required for music, sample and vocal.
+    #[arg(long)]
+    pub prompt: Option<String>,
+    /// Words to sing, required for vocal only.
+    #[arg(long)]
+    pub lyrics: Option<String>,
+    /// For vocals, also extract the vocal stem with installed HTDemucs.
+    #[arg(long)]
+    #[serde(default)]
+    pub isolate: bool,
+    /// Duration in seconds instead of bars. Sample defaults to 2s.
+    #[arg(long, conflicts_with = "bars")]
+    pub seconds: Option<u32>,
+    /// Music or vocal duration in 4/4 bars at project tempo, rounded to whole seconds.
+    #[arg(long)]
+    pub bars: Option<u32>,
+    /// Number of sequential takes, 1..4. Each increments seed. Not for stems.
+    #[arg(long)]
+    #[schemars(range(min = 1, max = 4))]
+    pub takes: Option<u32>,
+    #[arg(long)]
+    pub seed: Option<u32>,
+    /// Existing library WAV, only for stems.
+    #[arg(long)]
+    pub clip: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    /// Exact WAV name from daw_clips or daw_status.native.files. Choose either name or pattern.
+    #[arg(long, conflicts_with = "pattern", required_unless_present = "pattern")]
+    pub name: Option<String>,
+    /// Existing pattern number from daw_arrangement, to add a linked repeat.
+    #[arg(long)]
+    pub pattern: Option<u64>,
+    /// Trim this WAV placement in decibels. -48 through 0, default 0. Try -9 when layering.
+    #[arg(long, allow_negative_numbers = true, requires = "name")]
+    #[schemars(range(min=-48,max=0))]
+    pub gain_db: Option<i8>,
+    /// One-based target bar.
+    #[arg(long)]
+    #[schemars(range(min = 1, max = 1024))]
+    pub bar: u32,
+    /// One-based quarter note within the bar. Defaults to 1.
+    #[arg(long)]
+    pub beat: Option<u32>,
+    /// One-based track number. Omit to create a new track in the same undo step.
+    #[arg(long)]
+    pub lane: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    /// Skip this many placements. Default 0, page size 100.
+    #[arg(long)]
+    pub offset: Option<u32>,
+}
+
 #[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     /// Inspect live audio, current clip and Flash job.
     Status,
+    /// Read lanes, patterns and placements in the current Playlist.
+    Arrangement(Page),
+    /// Add a library WAV or linked pattern to the Playlist.
+    Place(Place),
+    /// Create music, vocals, samples, melodies or stems with installed models.
+    Create(Create),
     /// Play the current clip from the beginning.
     Play,
     /// Start Pattern or Song playback in the open studio.

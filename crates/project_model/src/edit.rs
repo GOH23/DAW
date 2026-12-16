@@ -479,11 +479,12 @@ mod tests {
                             ClipSource::Audio {
                                 asset,
                                 offset_frames,
+                                gain_db,
                                 insert,
                             } => {
                                 let asset = asset.0;
                                 let insert = insert.0;
-                                format!("audio:{asset}:{offset_frames}:{insert}")
+                                format!("audio:{asset}:{offset_frames}:{insert}:{gain_db}")
                             }
                         };
                         (clip.start, clip.length, source)
@@ -1860,6 +1861,7 @@ mod tests {
                 source: ClipSource::Audio {
                     asset: AssetId(7),
                     offset_frames: 12,
+                    gain_db: 0,
                     insert: InsertId(3),
                 },
             }],
@@ -1967,6 +1969,7 @@ mod tests {
             ClipSource::Audio {
                 asset: AssetId(7),
                 offset_frames: 12,
+                gain_db: 0,
                 insert: InsertId(3),
             }
         ));

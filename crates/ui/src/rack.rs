@@ -1351,6 +1351,7 @@ mod tests {
             source: ClipSource::Audio {
                 asset,
                 offset_frames: 100,
+                gain_db: 0,
                 insert: MASTER,
             },
         };

@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod activity;
 mod agents;
+mod creation;
 mod design;
 mod factory;
 mod flash;
 mod model_cli;
 mod models;
 mod piano_roll;
+mod placement;
 mod playlist;
 mod rack;
 mod sequencer;
@@ -128,6 +131,7 @@ enum EditorTab {
 
 #[derive(Default)]
 struct Sampler {
+    project_epoch: u64,
     starter: bool,
     meters: [f32; 2],
     engine: Option<AudioEngine>,
@@ -159,6 +163,7 @@ impl Sampler {
             Ok(engine) => {
                 // A new stream may have a different sample rate. Rebuild the
                 // rack only once we actually have a replacement output.
+                self.project_epoch += 1;
                 self.rack = ChannelRack::default();
                 self.timeline = playlist::Timeline::default();
                 self.current_clip = None;

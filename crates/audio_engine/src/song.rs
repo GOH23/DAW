@@ -150,6 +150,7 @@ impl Plan {
                     ClipSource::Audio {
                         asset,
                         offset_frames,
+                        gain_db,
                         insert,
                     } => {
                         ensure!(
@@ -161,7 +162,9 @@ impl Plan {
                             offset_frames < clip.frames().len() as u64,
                             "Смещение за границей WAV"
                         );
-                        add(clip, left, offset_frames, UNIT, 1.)?;
+                        ensure!((-48..=0).contains(&gain_db), "Уровень клипа от −48 до 0 дБ");
+                        let gain = 10f32.powf(gain_db as f32 / 20.);
+                        add(clip, left, offset_frames, UNIT, gain)?;
                     }
                     ClipSource::Pattern { id, offset } => {
                         let pattern = project

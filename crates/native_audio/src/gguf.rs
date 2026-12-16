@@ -66,6 +66,9 @@ api! {
     registry_free(Ptr)->();
     model_load(Ptr,Str,*const Config,Const,*mut Ptr)->c_int;
     model_free(Ptr)->();
+    options_create()->Ptr;
+    options_set(Ptr,Str,Str)->c_int;
+    options_free(Ptr)->();
     session_create(Const,Str,Str,*const Backend,Const,*mut Ptr)->c_int;
     session_free(Ptr)->();
     request_create()->Ptr;
@@ -142,13 +145,32 @@ pub(super) fn run(model: Model, path: &Path, job: &Request, folder: &Path) -> Re
         let loaded = api.create(api.model_free, |p| {
             (api.model_load)(registry.0, weights.as_ptr(), &config, null(), p)
         })?;
+        // The default 128-frame decoder tile can exhaust a 16 GiB CPU
+        // host even on a short Flash vocal. Keep the 32-frame overlap and
+        // use the smaller tile supported by the pinned ACE Music backend.
+        let options = if model.family == "ace_music" {
+            let raw = (api.options_create)();
+            ensure!(
+                !raw.is_null(),
+                "Недостаточно памяти для параметров ACE Music"
+            );
+            let options = Handle(raw, api.options_free);
+            api.check((api.options_set)(
+                options.0,
+                c"decoder_tile_frames".as_ptr(),
+                c"64".as_ptr(),
+            ))?;
+            Some(options)
+        } else {
+            None
+        };
         let session = api.create(api.session_free, |p| {
             (api.session_create)(
                 loaded.0,
                 task.as_ptr(),
                 c"offline".as_ptr(),
                 &backend,
-                null(),
+                options.as_ref().map_or(null(), |opts| opts.0.cast_const()),
                 p,
             )
         })?;
