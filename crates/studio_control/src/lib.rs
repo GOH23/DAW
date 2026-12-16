@@ -63,8 +63,17 @@ pub struct Transport {
     #[arg(value_enum)]
     pub mode: Playback,
     /// Optional one-based starting bar for song playback.
-    #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=1024))]
+    #[schemars(range(min = 1, max = 1024))]
     pub bar: Option<u32>,
+    /// One-based quarter note within the bar. Defaults to 1.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=4))]
+    #[schemars(range(min = 1, max = 4))]
+    pub beat: Option<u32>,
+    /// Additional ticks into the beat, 0..959. Defaults to 0.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(0..=959))]
+    #[schemars(range(min = 0, max = 959))]
+    pub tick: Option<u32>,
 }
 
 #[derive(
@@ -133,15 +142,51 @@ pub struct Place {
     #[schemars(range(min = 0, max = 4))]
     pub insert: Option<u8>,
     /// One-based target bar.
-    #[arg(long)]
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=1024))]
     #[schemars(range(min = 1, max = 1024))]
     pub bar: u32,
     /// One-based quarter note within the bar. Defaults to 1.
-    #[arg(long)]
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=4))]
+    #[schemars(range(min = 1, max = 4))]
     pub beat: Option<u32>,
+    /// Additional ticks into the beat, 0..959. Defaults to 0.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(0..=959))]
+    #[schemars(range(min = 0, max = 959))]
+    pub tick: Option<u32>,
     /// One-based track number. Omit to create a new track in the same undo step.
     #[arg(long)]
     pub lane: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Tempo {
+    /// Project tempo, 20..300 BPM. WAV playback speed stays unchanged.
+    #[schemars(range(min = 20, max = 300))]
+    pub bpm: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Nudge {
+    /// One-based track from daw_arrangement.
+    #[arg(long)]
+    #[schemars(range(min = 1))]
+    pub lane: u32,
+    /// Existing clip start_ticks from daw_arrangement, counted from song start.
+    #[arg(long)]
+    pub start_ticks: u64,
+    /// Shift in milliseconds, rounded to the nearest tick. Negative moves earlier.
+    #[arg(
+        long,
+        allow_negative_numbers = true,
+        conflicts_with = "ticks",
+        required_unless_present = "ticks"
+    )]
+    pub ms: Option<f64>,
+    /// Exact signed shift in ticks instead of ms (960 ticks per beat).
+    #[arg(long, allow_negative_numbers = true)]
+    pub ticks: Option<i64>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
@@ -190,6 +235,10 @@ pub enum Command {
     Arrangement(Page),
     /// Add a library WAV or linked pattern to the Playlist.
     Place(Place),
+    /// Change the tempo of the open project without time stretching.
+    Tempo(Tempo),
+    /// Move a clip earlier or later by milliseconds or ticks.
+    Nudge(Nudge),
     /// Adjust the live stereo mix or route a rack channel.
     Mixer(MixEdit),
     /// Create music, vocals, samples, melodies or stems with installed models.

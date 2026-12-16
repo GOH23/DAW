@@ -689,6 +689,7 @@ impl Models {
                             name: Some(name.into_owned()),
                             bar: self.bar,
                             beat: None,
+                            tick: None,
                             lane: None,
                             pattern: None,
                             gain_db: None,

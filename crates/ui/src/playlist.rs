@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     design::{EDGE, PALETTE, SIDE},
     rack::RackTransport,
-    sequencer::{BAR_TICKS, STEP_TICKS},
+    sequencer::{BAR_TICKS, ClipClock, STEP_TICKS},
 };
 use egui::{Align2, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
 use project_model::{ClipSource, MASTER, PPQ, Placement, Slot, Tick};
@@ -27,7 +27,7 @@ struct Drag {
     lane: usize,
 }
 
-pub struct WavDrop(pub String, pub Clip);
+pub struct WavDrop(pub String, pub Clip, pub Waveform);
 
 pub struct Timeline {
     pub pattern_focus: bool,
@@ -61,7 +61,7 @@ impl Default for Timeline {
 struct Scale {
     first: Tick,
     pixels: f32,
-    frames_per_tick: f64,
+    clock: ClipClock,
     grid: Tick,
 }
 
@@ -71,12 +71,6 @@ impl Scale {
     }
     fn tick(self, x: f32) -> Tick {
         self.first + (x.max(0.) / self.pixels) as Tick
-    }
-    fn duration(self, frames: u64) -> Tick {
-        (frames as f64 / self.frames_per_tick).ceil() as Tick
-    }
-    fn frames(self, ticks: Tick) -> u64 {
-        (ticks as f64 * self.frames_per_tick).round() as u64
     }
     fn drag(self, p: &Placement, tool: Tool, dx: f32, rack: &ChannelRack) -> Placement {
         let mut next = p.clone();
@@ -92,10 +86,11 @@ impl Scale {
                 let Some((_, clip)) = rack.asset(asset) else {
                     return next;
                 };
-                let offset = (offset_frames as f64 / self.frames_per_tick).round() as Tick;
+                let offset = (offset_frames as f64 / self.clock.frames_per_tick()).round() as Tick;
                 (
                     offset,
-                    self.duration(clip.frames().len() as u64 - offset_frames),
+                    self.clock
+                        .wav_ticks(p.start, clip.frames().len() as u64 - offset_frames),
                 )
             }
         };
@@ -116,20 +111,20 @@ impl Scale {
                 }
             }
             Tool::Left => {
-                let start = p
-                    .start
-                    .saturating_add_signed(delta)
-                    .clamp(p.start.saturating_sub(offset), end - min);
+                let start = p.start.saturating_add_signed(delta).clamp(
+                    p.start.saturating_sub(offset),
+                    (end - min).min(p.start + remain - 1),
+                );
                 next.start = start;
                 next.length = end - start;
                 match &mut next.source {
                     ClipSource::Pattern { offset, .. } => *offset = (*offset + start) - p.start,
                     ClipSource::Audio { offset_frames, .. } => {
                         if start >= p.start {
-                            *offset_frames += self.frames(start - p.start)
+                            *offset_frames += self.clock.frame(start) - self.clock.frame(p.start)
                         } else {
-                            *offset_frames =
-                                offset_frames.saturating_sub(self.frames(p.start - start))
+                            *offset_frames = offset_frames
+                                .saturating_sub(self.clock.frame(p.start) - self.clock.frame(start))
                         }
                     }
                 }
@@ -188,6 +183,23 @@ impl Timeline {
                 *error = rack.delete_clip(slot, engine).err();
             } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::D)) {
                 *error = duplicate(rack, slot, engine).err()
+            } else if let Some(delta) = ui.input_mut(|input| {
+                // Use the event's modifiers: Shift can be released before
+                // the next repaint. egui matches Alt even with extra Shift.
+                let alt = egui::Modifiers::ALT;
+                for (mods, ms) in [(alt | egui::Modifiers::SHIFT, 10.), (alt, 1.)] {
+                    let ticks = sequencer::ticks_for_ms(ms, rack.bpm()).max(1);
+                    if input.consume_key(mods, Key::ArrowLeft) {
+                        return Some(-ticks);
+                    }
+                    if input.consume_key(mods, Key::ArrowRight) {
+                        return Some(ticks);
+                    }
+                }
+                None
+            }) {
+                self.pattern_focus = false;
+                *error = rack.nudge(slot, delta, engine).err();
             }
         }
     }
@@ -204,7 +216,7 @@ impl Timeline {
                 .width(66.)
                 .selected_text(snap_name(self.grid))
                 .show_ui(ui, |ui| {
-                    for value in [BAR_TICKS, PPQ, PPQ / 2, STEP_TICKS] {
+                    for value in [BAR_TICKS, PPQ, PPQ / 2, STEP_TICKS, PPQ / 8, PPQ / 16, 1] {
                         ui.selectable_value(&mut self.grid, value, snap_name(value));
                     }
                 })
@@ -216,18 +228,20 @@ impl Timeline {
                 .on_hover_text("К предыдущим тактам")
                 .clicked()
             {
-                self.first = self.first.saturating_sub(self.bars * BAR_TICKS / 2);
+                self.first = self
+                    .first
+                    .saturating_sub((self.bars / 2).max(1) * BAR_TICKS);
                 self.follow = false;
             }
             if ui.button(">").on_hover_text("К следующим тактам").clicked() {
-                self.first += self.bars * BAR_TICKS / 2;
+                self.first += (self.bars / 2).max(1) * BAR_TICKS;
                 self.follow = false;
             }
             if ui.button("−").on_hover_text("Уменьшить масштаб").clicked() {
                 self.bars = (self.bars * 2).min(16)
             }
             if ui.button("+").on_hover_text("Увеличить масштаб").clicked() {
-                self.bars = (self.bars / 2).max(2)
+                self.bars = (self.bars / 2).max(1)
             }
             self.first = self.first.min((MAX_BARS - self.bars) * BAR_TICKS);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -256,6 +270,9 @@ fn snap_name(grid: Tick) -> &'static str {
         BAR_TICKS => "Такт",
         PPQ => "1/4",
         STEP_TICKS => "1/16",
+        1 => "1 тик",
+        t if t == PPQ / 16 => "1/64",
+        t if t == PPQ / 8 => "1/32",
         _ => "1/8",
     }
 }
@@ -303,7 +320,8 @@ fn draw_clip(
     let paint = ui.painter();
     let color = match p.source {
         ClipSource::Pattern { id, .. } => PALETTE[(id.0 as usize - 1) % PALETTE.len()],
-        ClipSource::Audio { .. } => PALETTE[3],
+        ClipSource::Audio { insert: MASTER, .. } => PALETTE[6],
+        ClipSource::Audio { insert, .. } => PALETTE[(insert.0 as usize - 1) % PALETTE.len()],
     };
     let tint = if muted {
         MUTED.gamma_multiply(0.5)
@@ -329,7 +347,7 @@ fn draw_clip(
     let painter = paint.with_clip_rect(paint.clip_rect().intersect(r));
     let name = source_name(rack, p);
     painter.text(
-        r.min + vec2(4., 1.),
+        pos2(r.left().max(painter.clip_rect().left()) + 4., r.top() + 1.),
         Align2::LEFT_TOP,
         name,
         FontId::proportional(11.),
@@ -368,15 +386,28 @@ fn draw_clip(
             offset_frames,
             ..
         } => {
-            if let Some((_, clip)) = rack.asset(asset) {
+            if let Some(wave) = rack.waveform(asset) {
                 let bounds = body.intersect(painter.clip_rect());
+                let frames_per_pixel = scale.clock.frames_per_tick() / scale.pixels as f64;
+                let frame = |x: f32| {
+                    ((x - rect.left()) as f64 * frames_per_pixel) as usize + offset_frames as usize
+                };
                 let mut x = bounds.left();
                 while x < bounds.right() {
-                    let at = ((x - rect.left()) as f64 * scale.frames_per_tick
-                        / scale.pixels as f64) as usize
-                        + offset_frames as usize;
-                    if let Some([l, r]) = clip.frames().get(at) {
-                        let h = (l.abs().max(r.abs()).sqrt() * body.height() * 0.48).max(0.5);
+                    // Include the audio under the inset at both edges so an
+                    // attack at frame zero is not hidden by the clip border.
+                    let start = if x <= body.left() {
+                        offset_frames as usize
+                    } else {
+                        frame(x)
+                    };
+                    let end = frame(if x + 2. >= body.right() {
+                        rect.right()
+                    } else {
+                        x + 2.
+                    });
+                    if let Some(peak) = wave.draw_peak(start, end) {
+                        let h = (peak.sqrt() * body.height() * 0.48).max(0.5);
                         painter.line_segment(
                             [pos2(x, body.center().y - h), pos2(x, body.center().y + h)],
                             (1.4, tint),
@@ -396,9 +427,10 @@ impl Sampler {
                 return Err("Дождитесь загрузки WAV".into());
             }
             let clip = self.current_clip.clone().ok_or("Сначала откройте WAV")?;
-            let length = scale.duration(clip.frames().len() as u64);
+            let length = scale.clock.wav_ticks(start, clip.frames().len() as u64);
             let name = wav_label(self.source.as_deref());
-            let asset = self.rack.keep_audio(name, clip);
+            let wave = self.wave.clone().ok_or("Сначала откройте WAV")?;
+            let asset = self.rack.keep_audio(name, wave, clip);
             (
                 ClipSource::Audio {
                     asset,
@@ -465,7 +497,10 @@ impl Sampler {
                 let scale = Scale {
                     first: self.timeline.first,
                     pixels: (ui.available_width() - LABEL - 10.) / display as f32,
-                    frames_per_tick: rate as f64 * 60. / (self.rack.bpm() * PPQ as f64),
+                    clock: ClipClock {
+                        bpm: self.rack.bpm(),
+                        rate,
+                    },
                     grid: self.timeline.grid,
                 };
                 let (r, ruler) =
@@ -479,9 +514,10 @@ impl Sampler {
                                 self.rack.play_from(Mode::Song, at, &mut self.engine).err();
                         }
                         ruler.on_hover_text(format!(
-                            "Запустить Song · такт {} · доля {:.2}",
+                            "Запустить Song · такт {} · доля {} · тик {}",
                             at / BAR_TICKS + 1,
-                            (at % BAR_TICKS) as f64 / PPQ as f64 + 1.
+                            at % BAR_TICKS / PPQ + 1,
+                            at % PPQ
                         ));
                     }
                 }
@@ -561,12 +597,20 @@ impl Sampler {
         let wav = selected
             .filter(|p| matches!(p.source, ClipSource::Audio { .. }))
             .cloned();
-        let hint = selected
+        let hint = self
+            .timeline
+            .drag
+            .as_ref()
+            .map(|d| &d.preview)
+            .or(selected)
             .map(|p| {
                 format!(
-                    "{}   ·   такт {}   ·   {:.2} доли",
-                    source_name(&self.rack, p),
+                    "Такт {} · доля {} · тик {}   |   {:.3} с   |   {} · {:.2} доли",
                     p.start / BAR_TICKS + 1,
+                    1 + p.start % BAR_TICKS / PPQ,
+                    p.start % PPQ,
+                    p.start as f64 * 60. / (self.rack.bpm() * PPQ as f64),
+                    source_name(&self.rack, p),
                     p.length as f64 / PPQ as f64
                 )
             })
@@ -579,7 +623,8 @@ impl Sampler {
             });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
-            if ui.available_width() < 660. {
+            let compact = ui.available_width() < 700.;
+            if compact {
                 ui.spacing_mut().button_padding.x = 4.;
             }
             if ui.button("+ Трек").clicked() {
@@ -597,13 +642,45 @@ impl Sampler {
             }
             ui.separator();
             if ui
-                .add_enabled(slot.is_some(), Button::new("Повторить клип"))
+                .add_enabled(
+                    slot.is_some(),
+                    Button::new(if compact {
+                        "Дубль"
+                    } else {
+                        "Повторить клип"
+                    }),
+                )
                 .on_hover_text("Связанный повтор справа · Ctrl+D")
                 .clicked()
                 && let Some(s) = slot
             {
                 self.timeline.pattern_focus = false;
                 self.error = duplicate(&mut self.rack, s, &mut self.engine).err()
+            }
+            if let Some(s) = slot {
+                ui.menu_button("Сдвиг", |ui| {
+                    ui.label("Раньше  /  позже");
+                    for ms in [None, Some(1.), Some(10.), Some(50.)] {
+                        ui.horizontal(|ui| {
+                            for (sign, direction) in [(-1, "−"), (1, "+")] {
+                                let (amount, label) = ms.map_or((1, "1 тик".to_owned()), |ms| {
+                                    (
+                                        sequencer::ticks_for_ms(ms, self.rack.bpm()).max(1),
+                                        format!("{ms} мс"),
+                                    )
+                                });
+                                if ui.button(format!("{direction}{label}")).clicked() {
+                                    self.timeline.pattern_focus = false;
+                                    self.error =
+                                        self.rack.nudge(s, sign * amount, &mut self.engine).err();
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                })
+                .response
+                .on_hover_text("Alt + ← / → · на 1 мс, с Shift · на 10 мс. Округление до тика.");
             }
             if let (Some(s), Some(mut p)) = (slot, wav)
                 && let ClipSource::Audio {
@@ -705,8 +782,10 @@ impl Sampler {
         if let Some((wav, lane, start)) = &drop_point
             && hit.dnd_release_payload::<WavDrop>().is_some()
         {
-            let length = scale.duration(wav.1.frames().len() as u64);
-            let asset = self.rack.keep_audio(wav.0.clone(), wav.1.clone());
+            let length = scale.clock.wav_ticks(*start, wav.1.frames().len() as u64);
+            let asset = self
+                .rack
+                .keep_audio(wav.0.clone(), wav.2.clone(), wav.1.clone());
             let source = ClipSource::Audio {
                 asset,
                 offset_frames: 0,
@@ -857,11 +936,18 @@ impl Sampler {
                 FontId::monospace(12.),
                 if lane.muted { BG } else { INK },
             );
-            let divisions = if self.timeline.bars <= 4 { 16 } else { 4 };
+            let divisions = match self.timeline.bars {
+                1 => (BAR_TICKS / scale.grid).clamp(16, 64),
+                2 => (BAR_TICKS / scale.grid).clamp(16, 32),
+                4 => 16,
+                _ => 4,
+            };
             for j in 0..=self.timeline.bars * divisions {
                 let x = left + j as f32 * BAR_TICKS as f32 * scale.pixels / divisions as f32;
                 let stroke = if j % divisions == 0 {
                     EDGE
+                } else if (j * 4) % divisions == 0 {
+                    EDGE.gamma_multiply(0.74)
                 } else {
                     EDGE.gamma_multiply(0.39)
                 };
@@ -886,13 +972,14 @@ impl Sampler {
             }
         }
         if let Some((wav, lane, start)) = drop_point {
-            let width = scale.duration(wav.1.frames().len() as u64) as f32 * scale.pixels;
+            let width =
+                scale.clock.wav_ticks(start, wav.1.frames().len() as u64) as f32 * scale.pixels;
             let pos = pos2(scale.x(left, start), lane_rect(lane).top() + 2.);
             let rect = Rect::from_min_size(pos, vec2(width, h - 4.));
             clipped.painter().rect(
                 rect,
                 4,
-                PALETTE[3].gamma_multiply(0.35),
+                PALETTE[6].gamma_multiply(0.35),
                 Stroke::new(1.5, INK),
                 StrokeKind::Inside,
             );
@@ -932,7 +1019,10 @@ mod tests {
         Scale {
             first: 0,
             pixels: 0.1,
-            frames_per_tick: 25.,
+            clock: ClipClock {
+                bpm: 120.,
+                rate: 48000,
+            },
             grid: STEP_TICKS,
         }
     }
@@ -963,11 +1053,43 @@ mod tests {
         assert_eq!(moved.source, left.source);
     }
     #[test]
+    fn repeated_crops_at_fractional_tempo_preserve_the_same_source_frame() {
+        let mut rack = ChannelRack::default();
+        let clip = crate::factory::kit(48000).unwrap().remove(0);
+        let scale = Scale {
+            pixels: 1.,
+            grid: 1,
+            clock: ClipClock {
+                bpm: 174.2,
+                rate: 48000,
+            },
+            ..scale()
+        };
+        let start = 2 * BAR_TICKS + 137;
+        let p = Placement {
+            start,
+            length: scale.clock.wav_ticks(start, clip.frames().len() as u64),
+            source: ClipSource::Audio {
+                asset: rack.keep_audio("keys".into(), Waveform::new(&clip, 48000), clip),
+                offset_frames: 0,
+                gain_db: 0,
+                insert: MASTER,
+            },
+        };
+        let mut next = p.clone();
+        for _ in 0..100 {
+            next = scale.drag(&next, Tool::Left, 1., &rack);
+        }
+        assert_eq!(next, scale.drag(&p, Tool::Left, 100., &rack));
+        assert_eq!(scale.drag(&next, Tool::Left, -100., &rack), p);
+    }
+
+    #[test]
     fn wav_crop_is_in_output_frames_and_cannot_extend_past_the_file() {
         let mut rack = ChannelRack::default();
         let clip = crate::factory::kit(48000).unwrap().remove(0);
-        let length = scale().duration(clip.frames().len() as u64);
-        let asset = rack.keep_audio("keys".into(), clip);
+        let length = scale().clock.wav_ticks(PPQ, clip.frames().len() as u64);
+        let asset = rack.keep_audio("keys".into(), Waveform::new(&clip, 48000), clip);
         let p = Placement {
             start: PPQ,
             length,

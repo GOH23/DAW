@@ -1,11 +1,14 @@
 //! Control-thread insertion of generated takes. Decode off-thread without
 //! disturbing the sampler. Validate the destination again at commit time.
-use super::{Clip, EditorTab, Sampler, sequencer::BAR_TICKS};
+use super::{
+    Clip, EditorTab, Sampler, Waveform,
+    sequencer::{BAR_TICKS, ClipClock},
+};
 use anyhow::{Context, Result, ensure};
-use project_model::{ClipSource, InsertId, PPQ, PatternId, Placement};
+use project_model::{ClipSource, InsertId, PPQ, PatternId, Placement, Slot};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use studio_control::Place;
+use studio_control::{Nudge, Place};
 use tokio::sync::oneshot;
 
 pub fn library_path(names: &[String], name: &str) -> Result<PathBuf> {
@@ -43,12 +46,14 @@ pub fn arrangement(s: &Sampler, offset: u32) -> Value {
             json!({
                 "lane":i+1, "bar":1+p.start/BAR_TICKS,
                 "beat":1.+(p.start%BAR_TICKS) as f64/PPQ as f64,
+                "beat_index":1+(p.start%BAR_TICKS)/PPQ, "tick":p.start%PPQ,
+                "start_seconds":p.start as f64 * 60. / (rack.bpm() * PPQ as f64),
                 "start_ticks":p.start, "length_ticks":p.length, "source":source
             })
         })
         .collect::<Vec<_>>();
     json!({
-        "bpm":rack.bpm(), "ticks_per_bar":BAR_TICKS, "total":total, "offset":offset, "clips":list,
+        "bpm":rack.bpm(), "ticks_per_beat":PPQ, "ticks_per_bar":BAR_TICKS, "total":total, "offset":offset, "clips":list,
         "lanes":lanes.iter().enumerate().map(|(i,l)|json!({
             "lane":i+1, "name":l.name, "muted":l.muted
         })).collect::<Vec<_>>(),
@@ -56,6 +61,48 @@ pub fn arrangement(s: &Sampler, offset: u32) -> Value {
             "pattern":id.0, "name":p.name, "length_ticks":p.length
         })).collect::<Vec<_>>()
     })
+}
+
+pub(super) fn position(bar: u32, beat: Option<u32>, tick: Option<u32>) -> Result<u64> {
+    let beat = beat.unwrap_or(1);
+    let tick = u64::from(tick.unwrap_or(0));
+    ensure!(
+        (1..=1024).contains(&bar) && (1..=4).contains(&beat) && tick < PPQ,
+        "Такт 1–1024, доля 1–4, тик 0–{}",
+        PPQ - 1
+    );
+    Ok(u64::from(bar - 1) * BAR_TICKS + u64::from(beat - 1) * PPQ + tick)
+}
+
+pub(super) fn nudge(s: &mut Sampler, req: Nudge) -> Result<Value> {
+    ready(s)?;
+    let delta = match (req.ms, req.ticks) {
+        (Some(ms), None) if ms.is_finite() => super::sequencer::ticks_for_ms(ms, s.rack.bpm()),
+        (None, Some(ticks)) => ticks,
+        _ => anyhow::bail!("Укажите сдвиг в мс или тиках"),
+    };
+    let lane = req.lane.checked_sub(1).context("Дорожки начинаются с 1")? as usize;
+    let index = s
+        .rack
+        .playlist()
+        .lanes
+        .get(lane)
+        .context("Дорожка не найдена")?
+        .clips
+        .iter()
+        .position(|p| p.start == req.start_ticks)
+        .context("Клип не найден в этой позиции. Проверьте daw_arrangement")?;
+    let start = s
+        .rack
+        .nudge(Slot { lane, index }, delta, &mut s.engine)
+        .map_err(anyhow::Error::msg)?;
+    s.editor_tab = EditorTab::Playlist;
+    s.timeline.reveal(start, lane);
+    s.error = None;
+    Ok(
+        json!({"accepted":true, "lane":req.lane, "start_ticks":start, "delta_ticks":delta,
+        "delta_ms":delta as f64 * 60_000. / (s.rack.bpm() * PPQ as f64)}),
+    )
 }
 
 struct Destination {
@@ -75,11 +122,6 @@ impl Destination {
             ),
             "Выход WAV — Master (0) или Insert 1–4"
         );
-        let beat = req.beat.unwrap_or(1);
-        ensure!(
-            (1..=1024).contains(&req.bar) && (1..=4).contains(&beat),
-            "Такт 1–1024, доля 1–4"
-        );
         ensure!(
             req.lane.is_none_or(|l| (1..=lanes).contains(&(l as usize))),
             "Дорожка не найдена"
@@ -89,7 +131,7 @@ impl Destination {
             "Укажите либо имя WAV, либо номер паттерна"
         );
         Ok(Self {
-            start: u64::from(req.bar - 1) * BAR_TICKS + u64::from(beat - 1) * PPQ,
+            start: position(req.bar, req.beat, req.tick)?,
             lane: req.lane.map(|l| l as usize - 1),
         })
     }
@@ -124,7 +166,7 @@ struct Pending {
     insert: InsertId,
     rate: u32,
     name: String,
-    decoded: oneshot::Receiver<Result<Clip>>,
+    decoded: oneshot::Receiver<Result<(Clip, Waveform)>>,
     client: Option<String>,
 }
 #[derive(Default)]
@@ -133,7 +175,11 @@ pub struct Inserts {
     id: u64,
     pub status: Value,
 }
-fn ready(s: &Sampler) -> Result<()> {
+pub(super) fn ready(s: &Sampler) -> Result<()> {
+    ensure!(
+        !s.starter && !(s.loading.is_some() && s.rack.is_empty()),
+        "Дождитесь загрузки стойки"
+    );
     ensure!(
         !s.timeline.dragging() && s.rack.piano().drag().is_none(),
         "Завершите перетаскивание в редакторе"
@@ -153,6 +199,7 @@ impl Inserts {
         ready(s)?;
         let target = Destination::new(&req, s.rack.playlist().lanes.len())?;
         let id = self.id + 1;
+        let start = target.start;
         if let Some(n) = req.pattern {
             let pat = PatternId(n);
             let p = s.rack.patterns().get(&pat).context("Паттерн не найден")?;
@@ -174,7 +221,10 @@ impl Inserts {
                 .sample_rate();
             let (send, decoded) = oneshot::channel();
             tokio::task::spawn_blocking(move || {
-                let _ = send.send(audio_engine::load_wav(&path, rate));
+                let _ = send.send(audio_engine::load_wav(&path, rate).map(|clip| {
+                    let wave = Waveform::new(&clip, rate);
+                    (clip, wave)
+                }));
             });
             self.status = json!({"id":id,"state":"loading","name":name,"bar":req.bar});
             self.pending = Some(Pending {
@@ -188,6 +238,7 @@ impl Inserts {
                 client: client.map(str::to_owned),
             });
         }
+        self.status["start_ticks"] = json!(start);
         self.id = id;
         Ok(json!({"accepted":true,"id":id,"placement":self.status}))
     }
@@ -207,15 +258,18 @@ impl Inserts {
         };
         let p = self.pending.take()?;
         let commit = || -> Result<usize> {
-            let clip = decoded?;
+            let (clip, wave) = decoded?;
             ensure!(
                 s.project_epoch == p.epoch && s.engine.as_ref().is_some_and(|e| !e.failed()),
                 "Аудиовыход изменился"
             );
             ready(s)?;
-            let duration =
-                clip.frames().len() as f64 * s.rack.bpm() * PPQ as f64 / (60. * p.rate as f64);
-            let asset = s.rack.keep_audio(p.name.clone(), clip);
+            let clock = ClipClock {
+                bpm: s.rack.bpm(),
+                rate: p.rate,
+            };
+            let duration = clock.wav_ticks(p.target.start, clip.frames().len() as u64);
+            let asset = s.rack.keep_audio(p.name.clone(), wave, clip);
             let source = ClipSource::Audio {
                 asset,
                 offset_frames: 0,
@@ -231,7 +285,7 @@ impl Inserts {
                 s,
                 format!("{label} {}", s.rack.playlist().lanes.len() + 1),
                 source,
-                duration.ceil() as u64,
+                duration,
             )
         };
         let result = match commit() {
@@ -257,6 +311,9 @@ mod tests {
     fn one_based_positions_and_exclusive_sources() {
         for value in [
             json!({"bar":0,"pattern":1}),
+            json!({"bar":1025,"pattern":1}),
+            json!({"bar":1,"beat":0,"pattern":1}),
+            json!({"bar":1,"tick":960,"pattern":1}),
             json!({"bar":1,"beat":5,"pattern":1}),
             json!({"bar":1,"pattern":1,"lane":0}),
             json!({"bar":1,"pattern":1,"lane":5}),
@@ -284,6 +341,7 @@ mod tests {
             insert: None,
             bar: 3,
             beat: Some(2),
+            tick: None,
             lane: None,
         };
         let result = ops.start(req.clone(), &mut s, &[], Some("test")).unwrap();
@@ -315,6 +373,88 @@ mod tests {
         assert_eq!(s.rack.playlist().lanes.len(), 4);
         s.rack.playlist_history(true, &mut s.engine).unwrap();
         assert_eq!(arrangement(&s, 0), data);
+    }
+
+    #[test]
+    fn exact_positions_round_trip_and_nudges_are_undoable() {
+        let mut s = Sampler::default();
+        s.rack.set_bpm(174.2, &mut s.engine).unwrap();
+        let mut ops = Inserts::default();
+        let req = serde_json::from_value(json!({
+            "pattern": s.rack.pattern_id().0, "bar":3, "beat":2, "tick":240, "lane":1
+        }))
+        .unwrap();
+        let result = ops.start(req, &mut s, &[], Some("test")).unwrap();
+        let start = 2 * BAR_TICKS + PPQ + 240;
+        assert_eq!(result["placement"]["start_ticks"], start);
+        let before = arrangement(&s, 0);
+        let clip = &before["clips"][0];
+        assert_eq!(clip["tick"], 240);
+        assert_eq!(clip["beat_index"], 2);
+        assert_eq!(clip["beat"], 2.25);
+        assert_eq!(position(3, Some(2), Some(240)).unwrap(), start);
+        assert_eq!(
+            position(1024, Some(4), Some(959)).unwrap(),
+            1024 * BAR_TICKS - 1
+        );
+        let edit = || Nudge {
+            lane: 1,
+            start_ticks: start,
+            ms: Some(-10.),
+            ticks: None,
+        };
+        let res = nudge(&mut s, edit()).unwrap();
+        assert_eq!(res["delta_ticks"], -28);
+        assert_eq!(res["start_ticks"], start - 28);
+        let after = arrangement(&s, 0);
+        assert_eq!(after["clips"][0]["start_ticks"], start - 28);
+        assert!(nudge(&mut s, edit()).is_err());
+        assert_eq!(arrangement(&s, 0), after);
+        s.rack.playlist_history(false, &mut s.engine).unwrap();
+        assert_eq!(arrangement(&s, 0), before);
+        s.rack.playlist_history(true, &mut s.engine).unwrap();
+        assert_eq!(arrangement(&s, 0), after);
+    }
+
+    #[test]
+    fn nudge_rejects_bad_offsets_and_collisions_without_mutating_the_playlist() {
+        let mut s = Sampler::default();
+        let mut ops = Inserts::default();
+        for bar in [1, 2] {
+            let req = serde_json::from_value(json!({
+                "pattern":s.rack.pattern_id().0, "bar":bar, "lane":1
+            }))
+            .unwrap();
+            ops.start(req, &mut s, &[], None).unwrap();
+        }
+        let before = arrangement(&s, 0);
+        for (ms, ticks) in [
+            (None, None),
+            (Some(1.), Some(1)),
+            (Some(f64::NAN), None),
+            (Some(0.01), None),
+            (None, Some(i64::MIN)),
+            (None, Some(i64::MAX)),
+            (None, Some(-1)),
+            (None, Some(1)),
+        ] {
+            assert!(
+                nudge(
+                    &mut s,
+                    Nudge {
+                        lane: 1,
+                        start_ticks: 0,
+                        ms,
+                        ticks
+                    }
+                )
+                .is_err()
+            );
+            assert_eq!(arrangement(&s, 0), before);
+        }
+        // A failed edit must not consume an undo step.
+        s.rack.playlist_history(false, &mut s.engine).unwrap();
+        assert_eq!(s.rack.playlist().lanes[0].clips.len(), 1);
     }
 
     #[test]

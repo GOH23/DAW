@@ -37,11 +37,23 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
-    for name in ["daw_create", "daw_place", "daw_arrangement", "daw_mixer"] {
+    assert_eq!(tools.len(), 17);
+    for name in [
+        "daw_create",
+        "daw_place",
+        "daw_arrangement",
+        "daw_mixer",
+        "daw_nudge",
+        "daw_tempo",
+    ] {
         assert!(tools.iter().any(|t| t["name"] == name));
     }
-    assert!(tools.iter().any(|t| t["name"] == "daw_transport"));
+    for name in ["daw_place", "daw_transport"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let properties = &tool["inputSchema"]["properties"];
+        assert!(properties["beat"].is_object());
+        assert!(properties["tick"].is_object());
+    }
     assert!(tools.iter().any(|t| t["name"] == "daw_native_render"
         && t["inputSchema"]["properties"]["model"]["type"] == "string"));
     assert!(tools.iter().any(|t| t["name"] == "daw_native_cancel"));
@@ -131,6 +143,30 @@ fn cli_rejects_ambiguous_music_requests_before_connecting() {
     let root = tempfile::tempdir().unwrap();
     for args in [
         &["ctl", "place", "--bar", "1"][..],
+        &[
+            "ctl",
+            "place",
+            "--bar",
+            "1",
+            "--pattern",
+            "1",
+            "--tick",
+            "960",
+        ],
+        &["ctl", "transport", "song", "--beat", "0"],
+        &["ctl", "nudge", "--lane", "1", "--start-ticks", "7"],
+        &[
+            "ctl",
+            "nudge",
+            "--lane",
+            "1",
+            "--start-ticks",
+            "7",
+            "--ms",
+            "1",
+            "--ticks",
+            "2",
+        ],
         &[
             "ctl",
             "place",

@@ -110,6 +110,14 @@ impl Studio {
                 return Ok(placement::arrangement(s, page.offset.unwrap_or_default()));
             }
             Command::Place(req) => return self.inserts.start(req, s, &self.library, Some(client)),
+            Command::Nudge(req) => return placement::nudge(s, req),
+            Command::Tempo(req) => {
+                placement::ready(s)?;
+                s.rack
+                    .set_bpm(req.bpm, &mut s.engine)
+                    .map_err(anyhow::Error::msg)?;
+                return Ok(json!({"accepted":true, "bpm":s.rack.bpm()}));
+            }
             Command::Create(req) => {
                 let input = req
                     .clip
@@ -185,9 +193,7 @@ impl Studio {
                     studio_control::Playback::Pattern => super::Mode::Pattern,
                     studio_control::Playback::Song => super::Mode::Song,
                 };
-                let bar = req.bar.unwrap_or(1);
-                ensure!(bar > 0, "Номер такта начинается с 1");
-                let tick = u64::from(bar - 1) * super::sequencer::BAR_TICKS;
+                let tick = placement::position(req.bar.unwrap_or(1), req.beat, req.tick)?;
                 s.rack
                     .play_from(mode, tick, &mut s.engine)
                     .map_err(anyhow::Error::msg)?;
@@ -396,6 +402,7 @@ impl Studio {
                         name: Some(name.into()),
                         bar: self.flash_bar,
                         beat: None,
+                        tick: None,
                         lane: None,
                         pattern: None,
                         gain_db: None,

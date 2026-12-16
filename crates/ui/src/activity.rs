@@ -35,10 +35,28 @@ pub fn describe(command: &Command) -> (&'static str, String) {
         Command::Clips => ("Библиотека WAV", String::new()),
         Command::Stop => ("Стоп", String::new()),
         Command::Play => ("Прослушивание WAV", String::new()),
+        Command::Tempo(r) => ("Темп проекта", format!("{} BPM", r.bpm)),
+        Command::Nudge(r) => (
+            "Сдвиг клипа",
+            format!(
+                "Дорожка {} · тик {} · {}",
+                r.lane,
+                r.start_ticks,
+                r.ms.map_or_else(
+                    || format!("{:+} тик.", r.ticks.unwrap_or_default()),
+                    |ms| format!("{ms:+} мс")
+                )
+            ),
+        ),
         Command::Transport(r) => (
             "Воспроизведение",
             match r.mode {
-                Playback::Song => format!("Song · такт {}", r.bar.unwrap_or(1)),
+                Playback::Song => format!(
+                    "Song · такт {} · доля {} · тик {}",
+                    r.bar.unwrap_or(1),
+                    r.beat.unwrap_or(1),
+                    r.tick.unwrap_or_default()
+                ),
                 Playback::Pattern => "Pattern".into(),
             },
         ),
@@ -63,12 +81,13 @@ pub fn describe(command: &Command) -> (&'static str, String) {
         Command::Place(r) => (
             "Вставка в Playlist",
             format!(
-                "{} · такт {} · доля {} · {}{}{}",
+                "{} · такт {} · доля {} · тик {} · {}{}{}",
                 r.name
                     .clone()
                     .unwrap_or_else(|| format!("Паттерн {}", r.pattern.unwrap_or_default())),
                 r.bar,
                 r.beat.unwrap_or(1),
+                r.tick.unwrap_or_default(),
                 r.lane
                     .map_or("новая дорожка".into(), |l| format!("трек {l}")),
                 r.gain_db.map_or_else(String::new, |v| format!(" · {v} дБ")),

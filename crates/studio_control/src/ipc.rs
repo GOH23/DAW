@@ -235,7 +235,7 @@ mod tests {
         );
         let done = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         let place = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name":"daw_place","arguments":{"pattern":1,"bar":3}}});
+            "params":{"name":"daw_place","arguments":{"pattern":1,"bar":3,"beat":2,"tick":240}}});
         stream
             .write_all(format!("{done}\n{place}\n").as_bytes())
             .await
@@ -250,6 +250,8 @@ mod tests {
             incoming.command,
             Command::Place(crate::Place {
                 bar: 3,
+                beat: Some(2),
+                tick: Some(240),
                 pattern: Some(1),
                 ..
             })

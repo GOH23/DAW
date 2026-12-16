@@ -344,6 +344,7 @@ impl ChannelRack {
     ) -> Result<(), String> {
         // Stage everything locally and publish just one complete rack.
         let mut candidate = ChannelRack::default();
+        candidate.project.bpm = self.bpm();
         let mut offline: Option<audio_engine::AudioEngine> = None;
         let beats: [&[usize]; 4] = [&[], &[0, 4, 8, 11, 12], &[4, 12], &[2, 6, 9, 10, 14, 15]];
         if clips.len() != beats.len() {
@@ -1375,7 +1376,7 @@ mod tests {
         let mut rack = ChannelRack::default();
         let mut tx = FakeTransport::new(48000);
         let clip = crate::factory::kit(48000).unwrap().remove(0);
-        let asset = rack.keep_audio("original".into(), clip);
+        let asset = rack.keep_audio("original".into(), crate::Waveform::new(&clip, 48000), clip);
         let p = Placement {
             start: BAR_TICKS,
             length: BAR_TICKS,
@@ -1406,7 +1407,9 @@ mod tests {
         assert!(rack.starter(kit.clone(), &mut transport).is_err());
         assert!(rack.is_empty());
         transport.fail_set_rack = false;
+        rack.set_bpm(174.2, &mut transport).unwrap();
         rack.starter(kit, &mut transport).unwrap();
+        assert_eq!(rack.bpm(), 174.2);
         assert_eq!(transport.racks.len(), 1);
         assert_eq!(transport.last_rack().len(), 4);
         assert_eq!(rack.insert_usage(), (4, 4));

@@ -128,12 +128,12 @@ pub fn bar(ui: &mut Ui, s: &mut Sampler, left: &mut bool, right: &mut bool) {
         let change = ui
             .add(
                 egui::DragValue::new(&mut tempo)
-                    .speed(0.5)
+                    .speed(0.1)
                     .range(sequencer::BPM_MIN..=sequencer::BPM_MAX)
-                    .max_decimals(1)
+                    .max_decimals(3)
                     .suffix(" BPM"),
             )
-            .on_hover_text("Темп · тяните или введите число")
+            .on_hover_text("Темп проекта · тяните или введите число. WAV сохраняют свою скорость. При ускорении конец клипа может обрезаться.")
             .changed();
         if ui.max_rect().width() > 1030. {
             ui.label(RichText::new("4/4").monospace().color(MUTED));

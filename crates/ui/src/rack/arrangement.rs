@@ -1,5 +1,6 @@
 //! Control-thread state for arranging clips. Only a compiled Plan reaches CPAL.
 use super::{BAR_TICKS, ChannelRack, PatternHistory, RackTransport};
+use crate::Waveform;
 use audio_engine::Clip;
 use project_model::{AssetId, ClipSource, Pattern, PatternId, Placement, Playlist, Slot};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +17,7 @@ pub(super) struct Arrangement {
     mode: Mode,
     pub(super) other_histories: BTreeMap<PatternId, PatternHistory>,
     pub(super) assets: BTreeMap<AssetId, Clip>,
-    labels: BTreeMap<AssetId, String>,
+    previews: BTreeMap<AssetId, (String, Waveform)>,
     selection: Option<Slot>,
     past: Vec<Snapshot>,
     future: Vec<Snapshot>,
@@ -123,14 +124,18 @@ impl ChannelRack {
 
     pub fn asset(&self, id: AssetId) -> Option<(&str, &Clip)> {
         Some((
-            self.arrangement.labels.get(&id)?,
+            &self.arrangement.previews.get(&id)?.0,
             self.arrangement.assets.get(&id)?,
         ))
     }
 
+    pub fn waveform(&self, id: AssetId) -> Option<&Waveform> {
+        Some(&self.arrangement.previews.get(&id)?.1)
+    }
+
     /// The clip is already decoded and resampled. Keep it independent of the
     /// currently previewed WAV and any sampler row removed later.
-    pub fn keep_audio(&mut self, name: String, clip: Clip) -> AssetId {
+    pub fn keep_audio(&mut self, name: String, wave: Waveform, clip: Clip) -> AssetId {
         let a = &mut self.arrangement;
         if let Some((&id, _)) = a
             .assets
@@ -142,7 +147,7 @@ impl ChannelRack {
         a.next_audio += 1;
         let id = AssetId((1 << 63) | a.next_audio);
         a.assets.insert(id, clip);
-        a.labels.insert(id, name);
+        a.previews.insert(id, (name, wave));
         id
     }
 
@@ -158,7 +163,7 @@ impl ChannelRack {
             })
             .collect();
         a.assets.retain(|k, _| keep.contains(k));
-        a.labels.retain(|k, _| keep.contains(k));
+        a.previews.retain(|k, _| keep.contains(k));
     }
 
     fn store_pattern(&mut self, mut pattern: Pattern, name: String) -> PatternId {
@@ -305,6 +310,25 @@ impl ChannelRack {
             self.arrangement.future.push(old);
         }
         Ok(())
+    }
+
+    pub fn nudge(
+        &mut self,
+        slot: Slot,
+        delta: i64,
+        transport: &mut dyn RackTransport,
+    ) -> Result<u64, String> {
+        if delta == 0 {
+            return Err("Для сдвига нужен хотя бы один тик".into());
+        }
+        let mut p = self.playlist().clip(slot).ok_or("Клип не найден")?.clone();
+        let start = p
+            .start
+            .checked_add_signed(delta)
+            .ok_or("Сдвиг за границы Playlist")?;
+        p.start = start;
+        self.place(Some(slot), slot.lane, p, transport)?;
+        Ok(start)
     }
 
     pub fn place(

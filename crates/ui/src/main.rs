@@ -605,9 +605,13 @@ impl Sampler {
                     if self.editor_tab == EditorTab::Playlist
                         && wave.drag_started()
                         && self.loading.is_none()
-                        && let Some(clip) = &self.current_clip
+                        && let (Some(clip), Some(preview)) = (&self.current_clip, &self.wave)
                     {
-                        wave.dnd_set_drag_payload(playlist::WavDrop(name, clip.clone()));
+                        wave.dnd_set_drag_payload(playlist::WavDrop(
+                            name,
+                            clip.clone(),
+                            preview.clone(),
+                        ));
                     }
                     if wave.clicked()
                         && self.loading.is_none()

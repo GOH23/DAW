@@ -35,6 +35,37 @@ const _: () = {
     assert!(STEP_TICKS * STEP_COUNT as Tick == BAR_TICKS);
 };
 
+pub fn ticks_for_ms(ms: f64, bpm: f64) -> i64 {
+    (ms * bpm * PPQ as f64 / 60_000.).round() as i64
+}
+
+/// Absolute sample positions for playlist edits. Keep the order of operations
+/// identical to Plan::compile, even when trimming a clip repeatedly.
+#[derive(Clone, Copy)]
+pub struct ClipClock {
+    pub bpm: f64,
+    pub rate: u32,
+}
+
+impl ClipClock {
+    pub fn frames_per_tick(self) -> f64 {
+        60. * f64::from(self.rate) / (self.bpm * PPQ as f64)
+    }
+
+    pub fn frame(self, tick: Tick) -> u64 {
+        (tick as f64 * 60. * f64::from(self.rate) / (self.bpm * PPQ as f64)).round() as u64
+    }
+
+    /// An exact musical interval can be rendered at zero or at the target
+    /// position. The two rounded frame counts can differ by one. Accept both
+    /// so duplicates stay on the grid, but cover any genuine trailing audio.
+    pub fn wav_ticks(self, start: Tick, frames: u64) -> Tick {
+        let ticks = ((frames as f64 / self.frames_per_tick()).round() as Tick).max(1);
+        let span = self.frame(start + ticks) - self.frame(start);
+        ticks + u64::from(frames > span.max(self.frame(ticks)))
+    }
+}
+
 /// Zero-based 1/16 step containing `position` frames into the bar for `bpm` and
 /// `sample_rate`.
 ///
@@ -68,6 +99,24 @@ pub fn step_at(position: u64, bpm: f64, sample_rate: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wavs_rounded_to_whole_samples_repeat_on_the_grid() {
+        for rate in [44_100, 48_000] {
+            for bpm in [89.75, 120., 174.2, 300.] {
+                let clock = ClipClock { bpm, rate };
+                let frames = clock.frame(BAR_TICKS);
+                for bar in 0..1024 {
+                    let start = bar * BAR_TICKS;
+                    let span = clock.frame(start + BAR_TICKS) - clock.frame(start);
+                    assert_eq!(clock.wav_ticks(start, frames), BAR_TICKS);
+                    assert_eq!(clock.wav_ticks(start, span), BAR_TICKS);
+                    assert_eq!(clock.wav_ticks(start, frames.max(span) + 1), BAR_TICKS + 1);
+                }
+                assert_eq!(clock.wav_ticks(0, 1), 1);
+            }
+        }
+    }
 
     #[test]
     fn grid_and_defaults_derive_from_ppq() {

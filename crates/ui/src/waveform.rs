@@ -2,8 +2,10 @@ use super::{MINT, MUTED, PANEL};
 use audio_engine::Clip;
 use eframe::egui::{Align2, Color32, FontId, Sense, Ui, pos2, vec2};
 
+#[derive(Clone)]
 pub struct Waveform {
-    peaks: Vec<f32>,
+    peaks: std::sync::Arc<[f32]>,
+    stride: usize,
     frames: usize,
     duration: f32,
 }
@@ -11,17 +13,37 @@ pub struct Waveform {
 impl Waveform {
     // Precompute a bounded preview on the same worker that decodes the WAV.
     pub fn new(clip: &Clip, rate: u32) -> Self {
-        let frames = clip.frames().len();
-        let peaks = clip
-            .frames()
-            .chunks(frames.div_ceil(2048))
+        Self::from_frames(clip.frames(), rate)
+    }
+
+    fn from_frames(samples: &[[f32; 2]], rate: u32) -> Self {
+        let frames = samples.len();
+        // Keep short attacks visible when zoomed into a single bar. Clones
+        // share at most 256 KiB of peaks, even for long backing tracks.
+        let stride = frames.div_ceil(65_536).max(64);
+        let peaks = samples
+            .chunks(stride)
             .map(|chunk| chunk.iter().flatten().map(|s| s.abs()).fold(0., f32::max))
             .collect();
         Self {
             peaks,
+            stride,
             frames,
             duration: frames as f32 / rate as f32,
         }
+    }
+
+    /// Return the peak over every bucket touched by this display interval.
+    fn peak(&self, start: usize, end: usize) -> f32 {
+        if start >= self.frames || end <= start {
+            return 0.;
+        }
+        let range = start / self.stride..end.min(self.frames).div_ceil(self.stride);
+        self.peaks[range].iter().copied().fold(0., f32::max)
+    }
+
+    pub fn draw_peak(&self, start: usize, end: usize) -> Option<f32> {
+        (start < self.frames).then(|| self.peak(start, end))
     }
 }
 
@@ -98,9 +120,9 @@ pub fn draw(
     let mid = plot.center().y;
     let bars = (plot.width() / 1.6) as usize;
     for i in 0..bars {
-        let j = i * w.peaks.len() / bars;
-        let k = ((i + 1) * w.peaks.len() / bars).max(j + 1);
-        let peak = w.peaks[j..k].iter().copied().fold(0., f32::max);
+        let j = i * w.frames / bars;
+        let k = ((i + 1) * w.frames / bars).max(j + 1);
+        let peak = w.peak(j, k);
         let amp = (plot.height() * 0.49 * peak.sqrt()).max(0.65);
         let x = plot.left() + (i as f32 + 0.5) * plot.width() / bars as f32;
         let color = if x < cursor { MUTED } else { MINT };
@@ -116,4 +138,20 @@ pub fn draw(
     );
     hit.on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
         .on_hover_text("Клик или пробел для прослушивания · Тяните WAV в Playlist")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn playlist_columns_include_short_hits_between_pixel_centres() {
+        let mut pcm = vec![[0., 0.]; 4097];
+        pcm[651] = [0., -0.75];
+        pcm[4096] = [0.25, 0.];
+        let wave = Waveform::from_frames(&pcm, 48_000);
+        assert_eq!(wave.peak(0, 512), 0.);
+        assert_eq!(wave.peak(512, 1024), 0.75);
+        assert_eq!(wave.peak(4096, 5000), 0.25);
+        assert_eq!(wave.draw_peak(4097, 5000), None);
+    }
 }
