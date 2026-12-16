@@ -27,6 +27,42 @@ pub struct Clip {
 }
 
 impl Clip {
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+    pub fn from_stereo(
+        samples: Vec<f32>,
+        rate: u32,
+        output_rate: u32,
+        source: (u64, u32),
+    ) -> Result<Self> {
+        ensure!(
+            samples.len().is_multiple_of(2)
+                && (8000..=384000).contains(&source.1)
+                && (1..=MAX_FRAMES as u64).contains(&source.0),
+            "Некорректный PCM проекта"
+        );
+        let expected = source.0 as f64 * rate as f64 / source.1 as f64;
+        ensure!(
+            (expected - (samples.len() / 2) as f64).abs() <= 2.,
+            "Длина исходной записи не совпадает"
+        );
+        let mut clip = from_pcm(samples, rate, output_rate, 2)?;
+        clip.original = Some(source);
+        Ok(clip)
+    }
+    pub fn at_rate(&self, rate: u32) -> Result<Self> {
+        if self.rate == rate {
+            return Ok(self.clone());
+        }
+        Self::from_stereo(
+            self.frames.iter().flatten().copied().collect(),
+            self.rate,
+            rate,
+            self.source_length(),
+        )
+    }
+
     /// Frame count and rate before conversion to the output device. Musical
     /// length is measured here, so ceil in resampling cannot add a MIDI tick.
     pub fn source_length(&self) -> (u64, u32) {
@@ -108,7 +144,17 @@ pub fn decode(input: Box<dyn MediaSource>, output_rate: u32) -> Result<Clip> {
         block.copy_to_slice_interleaved(&mut samples[start..]);
     }
 
+    from_pcm(samples, rate, output_rate, channels)
+}
+
+fn from_pcm(mut samples: Vec<f32>, rate: u32, output_rate: u32, channels: usize) -> Result<Clip> {
     let n = samples.len() / channels;
+    ensure!(
+        n <= MAX_FRAMES
+            && (8000..=384000).contains(&rate)
+            && (8000..=384000).contains(&output_rate),
+        "Недопустимый размер PCM"
+    );
     ensure!(n > 0, "Пустой WAV");
     ensure!(
         samples.iter().all(|v| v.is_finite()),

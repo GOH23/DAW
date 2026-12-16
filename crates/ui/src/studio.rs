@@ -17,11 +17,13 @@ use studio_control::{Command, Remote};
 
 pub struct Studio {
     sampler: Sampler,
+    files: crate::project::Files,
     flash: FlashPanel,
     agents: Agents,
     pane: usize,
     models: Models,
     lab: crate::lab::Lab,
+    vocal: crate::vocal::Editor,
     left: bool,
     right: bool,
     search: String,
@@ -36,19 +38,30 @@ pub struct Studio {
 
 impl Studio {
     pub fn new(source: Option<PathBuf>, control: bool, single: bool) -> Self {
+        let mut source = source;
+        let file = source.take_if(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("daw")));
         let mut sampler = Sampler {
-            starter: !single && source.is_none(),
+            starter: !single && source.is_none() && file.is_none(),
             source,
             ..Default::default()
         };
         sampler.connect();
+        let mut files = crate::project::Files::default();
+        if let Some(path) = file {
+            sampler.loading = None;
+            if let Err(e) = files.open(&sampler, Some(path), false) {
+                files.fail(e);
+            }
+        }
         let mut studio = Self {
+            files,
             sampler,
             flash: FlashPanel::default(),
             agents: Agents::default(),
             pane: 0,
             models: Models::default(),
             lab: Default::default(),
+            vocal: Default::default(),
             left: true,
             right: true,
             search: String::new(),
@@ -105,9 +118,19 @@ impl Studio {
     }
 
     fn dispatch(&mut self, command: Command, client: &str) -> Result<Value> {
+        ensure!(
+            !(self.files.opening || self.files.closing)
+                || matches!(command, Command::Status | Command::Clips),
+            "Идёт смена проекта"
+        );
         let s = &mut self.sampler;
         let engine = s.engine.as_ref().filter(|e| !e.failed());
         match command {
+            Command::Project(req) => {
+                placement::ready(s)?;
+                ensure!(!self.inserts.busy(), "Дождитесь загрузки клипа");
+                return self.files.remote(s, req);
+            }
             Command::Arrangement(page) => {
                 return Ok(placement::arrangement(s, page.offset.unwrap_or_default()));
             }
@@ -120,6 +143,7 @@ impl Studio {
                     .map_err(anyhow::Error::msg)?;
                 return Ok(json!({"accepted":true, "bpm":s.rack.bpm()}));
             }
+            Command::Sync(req) => return self.vocal.remote(req, &self.library, s.rack.bpm()),
             Command::Audio(req) => {
                 let path = placement::library_path(&self.library, &req.clip)?;
                 return self.lab.start(path, req, s.rack.bpm());
@@ -147,6 +171,8 @@ impl Studio {
             }
             Command::Status => {
                 return Ok(json!({
+                    "project":self.files.status,
+                    "recording":self.files.recorder.is_some(),
                     "audio": engine.map(|e| {
                         let loop_position = e.loop_position();
                         json!({"rate":e.sample_rate(), "channels":e.channels(),
@@ -155,7 +181,7 @@ impl Studio {
                             "loop_position":loop_position, "looping":loop_position.is_some(),
                             "xruns":e.xruns()})
                     }),
-                    "loading": s.loading.is_some(), "error":s.error,
+                    "loading": s.loading.is_some()||self.files.opening, "error":s.error,
                     "clip":s.wave.as_ref().map(|_| s.source.as_ref().and_then(|p| p.file_name())
                         .and_then(|n| n.to_str()).unwrap_or("Orbit.wav")),
                     // R3 summary only: the existing `audio` fields keep their
@@ -181,6 +207,7 @@ impl Studio {
                     },
                     "native":self.models.status(),
                     "audio_lab":self.lab.status(),
+                    "vocal_sync":self.vocal.status,
                     "placement":self.inserts.status,
                 }));
             }
@@ -252,6 +279,9 @@ impl Studio {
 
     fn update(&mut self) {
         self.sampler.poll();
+        if self.files.poll(&mut self.sampler) {
+            self.refresh();
+        }
         if let Some((client, result)) = self.inserts.poll(&mut self.sampler) {
             match result {
                 Ok(msg) => self.activity.record(&client, "Клип добавлен", &msg, false),
@@ -282,6 +312,17 @@ impl Studio {
                 status["message"].as_str().unwrap_or("Готово"),
                 status["output"].as_str().unwrap_or(""),
                 status["state"] == "failed",
+            );
+        }
+        if let Some(result) = self.vocal.poll() {
+            if result.is_ok() {
+                self.refresh();
+            }
+            self.activity.record(
+                "Вокал",
+                "Привязка к биту",
+                result.as_ref().unwrap_or_else(|e| e),
+                result.is_err(),
             );
         }
         if let Some(result) = self.lab.poll() {
@@ -440,8 +481,14 @@ impl Studio {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             ui.spacing_mut().button_padding.x = 4.;
-            let w = (ui.available_width() - 9.) / 4.;
-            for (i, title) in [(0, "Модели"), (3, "WAV"), (1, "ACE API"), (2, "MCP / CLI")] {
+            let w = (ui.available_width() - 12.) / 5.;
+            for (i, title) in [
+                (0, "Модели"),
+                (3, "WAV"),
+                (4, "Бит"),
+                (1, "ACE"),
+                (2, "MCP"),
+            ] {
                 if ui.add(tab_button(title, w, self.pane == i)).clicked() {
                     self.pane = i;
                 }
@@ -460,7 +507,17 @@ impl Studio {
                 match self.pane {
                     0 => self.models.show(ui, &mut self.sampler),
                     1 => self.flash_panel(ui),
+                    4 => {
+                        if let Some(file) = self.vocal.show(ui, &mut self.sampler, &self.library) {
+                            self.models.queue_place(file);
+                        }
+                        self.models.destination(ui);
+                    }
                     3 => {
+                        if ui.button("Вокал и бит  ·  несколько точек").clicked()
+                        {
+                            self.pane = 4;
+                        }
                         if let Some(name) = self.lab.show(ui, &mut self.sampler) {
                             self.models.queue_place(name);
                         }
@@ -639,6 +696,7 @@ impl Studio {
 impl eframe::App for Studio {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.update();
+        self.files.maintain(ctx, &self.sampler, self.inserts.busy());
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
     }
 
@@ -649,6 +707,19 @@ impl eframe::App for Studio {
                 .fill(SIDE)
                 .inner_margin(egui::Margin::symmetric(16, 0))
         };
+        egui::Panel::top("project")
+            .exact_size(38.)
+            .resizable(false)
+            .frame(strip())
+            .show(ui, |ui| {
+                self.files.bar(ui, &mut self.sampler, self.inserts.busy());
+            });
+        if self.files.opening || self.files.closing {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.centered_and_justified(|ui| ui.spinner());
+            });
+            return;
+        }
         egui::Panel::top("transport")
             .exact_size(62.)
             .resizable(false)

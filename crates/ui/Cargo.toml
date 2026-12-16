@@ -19,9 +19,11 @@ anyhow.workspace = true
 tokio.workspace = true
 clap.workspace = true
 
+serde.workspace = true
+sha2 = "0.10"
+hound = "3.5"
+tempfile = "3"
+
 [[bin]]
 name = "daw"
 path = "src/main.rs"
-
-[dev-dependencies]
-tempfile = "3"

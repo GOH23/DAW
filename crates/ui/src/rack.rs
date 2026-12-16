@@ -33,6 +33,7 @@
 
 mod arrangement;
 mod mix;
+pub mod session;
 pub use arrangement::Mode;
 use audio_engine::mixer::Mix;
 
@@ -118,7 +119,7 @@ impl RackTransport for Option<AudioEngine> {
                 engine.set_rack(rack).map_err(|err| err.to_string())
             }
             Some(_) => Err("Потеряно соединение с аудиоустройством".into()),
-            None => Err("Нет аудиовыхода".into()),
+            None => Ok(()),
         }
     }
 

@@ -30,6 +30,8 @@ fn compact(s: &str) -> String {
 }
 pub fn describe(command: &Command) -> (&'static str, String) {
     match command {
+        Command::Sync(req) => ("Вокал и бит", req.clip.clone()),
+        Command::Project(req) => ("Проект", format!("{:?}", req.action)),
         Command::Status => ("Состояние студии", String::new()),
         Command::Arrangement(_) => ("Чтение Playlist", String::new()),
         Command::Clips => ("Библиотека WAV", String::new()),

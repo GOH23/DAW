@@ -284,6 +284,10 @@ pub struct Page {
 #[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    /// Match vocal landmarks to beats or a second WAV.
+    Sync(SyncVocal),
+    /// Save a new snapshot or export to a fresh local output.
+    Project(ProjectAction),
     /// Inspect live audio, current clip and Flash job.
     Status,
     /// Read lanes, patterns and placements in the current Playlist.
@@ -320,4 +324,66 @@ pub enum Command {
     Generate(Request),
     /// Cancel the current generation.
     Cancel,
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputKind {
+    Save,
+    Wav,
+    Flac,
+    Mp3,
+    Stems,
+    Master,
+}
+impl OutputKind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Save => "daw",
+            Self::Wav | Self::Master => "wav",
+            Self::Flac => "flac",
+            Self::Mp3 => "mp3",
+            Self::Stems => "stems",
+        }
+    }
+}
+#[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectAction {
+    /// Save a portable session, export Song, or render unmuted lanes as separate WAVs. Master uses FFmpeg loudness normalization.
+    #[arg(value_enum)]
+    pub action: OutputKind,
+    /// Render the active pattern instead of Song.
+    #[arg(long)]
+    #[serde(default)]
+    pub pattern: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SyncVocal {
+    /// Vocal WAV. Use an exact name from daw_clips.
+    #[arg(long, alias = "input")]
+    pub clip: String,
+    /// Optional drum WAV starting at the same musical position (from daw_clips).
+    #[arg(long, conflicts_with = "markers")]
+    pub reference: Option<String>,
+    /// Grid in ticks. 120, 240, 480 (default), 960, 1920 or 3840.
+    #[arg(long)]
+    pub grid: Option<u32>,
+    /// Correction amount from 0 to 1, default 0.8.
+    #[arg(long)]
+    pub strength: Option<f64>,
+    /// Maximum distance in ms when matching automatically, 1..250, default 85.
+    #[arg(long)]
+    pub window_ms: Option<f64>,
+    /// Explicit source milliseconds to destination ticks, e.g. 470=960,1040=1920.
+    #[arg(long)]
+    pub markers: Option<String>,
+    /// Analyze without writing a file.
+    #[arg(long)]
+    #[serde(default)]
+    pub dry_run: bool,
 }

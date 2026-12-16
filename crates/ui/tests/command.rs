@@ -37,9 +37,11 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 20);
     for name in [
         "daw_create",
+        "daw_project",
+        "daw_sync",
         "daw_audio",
         "daw_place",
         "daw_arrangement",

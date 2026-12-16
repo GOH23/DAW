@@ -24,16 +24,24 @@ const _: () = {
     assert!((STEP_COUNT as Tick) * STEP_TICKS == 4 * PPQ);
 };
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd,
+)]
 pub struct PatternId(pub u64);
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd,
+)]
 pub struct ChannelId(pub u64);
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd,
+)]
 pub struct InsertId(pub u64);
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd,
+)]
 pub struct AssetId(pub u64);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub channel: ChannelId,
     pub start: Tick,
@@ -42,7 +50,7 @@ pub struct Note {
     pub velocity: u8,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pattern {
     pub name: String,
     pub length: Tick,
@@ -51,18 +59,20 @@ pub struct Pattern {
     pub chords: Vec<(Tick, String)>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub enum Instrument {
     Sampler(AssetId),
     Synth(String),
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Channel {
     pub name: String,
     pub instrument: Instrument,
     pub insert: Option<InsertId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ClipSource {
     Pattern {
         id: PatternId,
@@ -77,26 +87,26 @@ pub enum ClipSource {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub start: Tick,
     pub length: Tick,
     pub source: ClipSource,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Lane {
     pub name: String,
     pub muted: bool,
     pub clips: Vec<Placement>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Playlist {
     pub lanes: Vec<Lane>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Insert {
     pub name: String,
     pub gain_db: f32,
@@ -105,13 +115,14 @@ pub struct Insert {
     pub solo: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Mixer {
     pub inserts: BTreeMap<InsertId, Insert>,
     pub master_db: f32,
     pub master_muted: bool,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Project {
     pub bpm: f64,
     pub channels: BTreeMap<ChannelId, Channel>,

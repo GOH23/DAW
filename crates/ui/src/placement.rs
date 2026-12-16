@@ -213,12 +213,7 @@ impl Inserts {
         } else {
             let name = req.name.context("Выберите WAV")?;
             let path = library_path(names, &name)?;
-            let rate = s
-                .engine
-                .as_ref()
-                .filter(|e| !e.failed())
-                .context("Нет аудиовыхода")?
-                .sample_rate();
+            let rate = s.rate();
             let (send, decoded) = oneshot::channel();
             tokio::task::spawn_blocking(move || {
                 let _ = send.send(audio_engine::load_wav(&path, rate).map(|clip| {
@@ -243,6 +238,9 @@ impl Inserts {
         Ok(json!({"accepted":true,"id":id,"placement":self.status}))
     }
 
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
     pub fn revoke(&mut self) {
         if self.pending.as_ref().is_some_and(|p| p.client.is_some()) {
             self.pending = None;
@@ -260,7 +258,7 @@ impl Inserts {
         let commit = || -> Result<usize> {
             let (clip, wave) = decoded?;
             ensure!(
-                s.project_epoch == p.epoch && s.engine.as_ref().is_some_and(|e| !e.failed()),
+                s.project_epoch == p.epoch && p.rate == s.rate(),
                 "Аудиовыход изменился"
             );
             ready(s)?;

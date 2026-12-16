@@ -2,6 +2,7 @@
 //! Rack voice pool. Only the renderer runs in CPAL's data callback.
 #![forbid(unsafe_code)]
 
+pub mod input;
 pub mod mixer;
 pub mod plan;
 pub mod rack;
@@ -273,6 +274,28 @@ fn connect<T: SizedSample + FromSample<f32>>(
         },
         None,
     )?)
+}
+
+/// Render exactly one cycle through the device renderer, without opening CPAL.
+pub fn bounce(
+    rack: Rack,
+    plan: plan::Plan,
+    mut block: impl FnMut(&[f32]) -> Result<()>,
+) -> Result<()> {
+    let mut left = plan.frames();
+    ensure!(left > 0, "Нет материала для экспорта");
+    let (mut control, mut renderer) = render::pair(Arc::default());
+    control.send(Command::SetRack(rack))?;
+    control.send(Command::StartLoop(plan))?;
+    let mut pcm = [0f32; 8192];
+    while left > 0 {
+        let n = left.min(4096);
+        let chunk = &mut pcm[..2 * n as usize];
+        renderer.render(chunk, 2);
+        block(chunk)?;
+        left -= n;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

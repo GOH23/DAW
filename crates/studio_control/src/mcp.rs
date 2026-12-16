@@ -55,8 +55,25 @@ impl Studio {
 #[tool_router]
 impl Studio {
     #[tool(
+        description = "Align multiple vocal attacks to the grid, a drum WAV with the same start, or hand-marked syllables. Start with dry_run=true. Writes a new clip only on apply. Poll daw_status.vocal_sync. Does not recognize lyrics or play audio."
+    )]
+    async fn daw_sync(&self, Parameters(req): Parameters<super::SyncVocal>) -> CallToolResult {
+        self.execute(Command::Sync(req)).await
+    }
+    #[tool(
+        description = "Save a portable project or export Song, Pattern, stems or a loudness-normalized master. Creates a fresh output in the studio data folder. Poll daw_status.project for the same id. Never overwrites or opens a project."
+    )]
+    async fn daw_project(
+        &self,
+        Parameters(req): Parameters<super::ProjectAction>,
+    ) -> CallToolResult {
+        self.execute(Command::Project(req)).await
+    }
+
+    #[tool(
         description = "Read the live studio's playback, loaded clip, device, mixer routes and peaks, installed native models, active jobs and output names."
     )]
+
     async fn daw_status(&self) -> CallToolResult {
         self.execute(Command::Status).await
     }

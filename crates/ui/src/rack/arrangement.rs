@@ -5,7 +5,7 @@ use audio_engine::Clip;
 use project_model::{AssetId, ClipSource, Pattern, PatternId, Placement, Playlist, Slot};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
     #[default]
     Pattern,
@@ -14,14 +14,14 @@ pub enum Mode {
 
 #[derive(Default)]
 pub(super) struct Arrangement {
-    mode: Mode,
+    pub(super) mode: Mode,
     pub(super) other_histories: BTreeMap<PatternId, PatternHistory>,
     pub(super) assets: BTreeMap<AssetId, Clip>,
-    previews: BTreeMap<AssetId, (String, Waveform)>,
+    pub(super) previews: BTreeMap<AssetId, (String, Waveform)>,
     selection: Option<Slot>,
     past: Vec<Snapshot>,
     future: Vec<Snapshot>,
-    next_audio: u64,
+    pub(super) next_audio: u64,
 }
 
 type Snapshot = (Playlist, Option<Slot>);

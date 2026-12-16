@@ -4,6 +4,7 @@ mod activity;
 mod agents;
 mod creation;
 mod design;
+mod export;
 mod factory;
 mod flash;
 mod lab;
@@ -13,9 +14,11 @@ mod models;
 mod piano_roll;
 mod placement;
 mod playlist;
+mod project;
 mod rack;
 mod sequencer;
 mod studio;
+mod vocal;
 mod waveform;
 
 use clap::Parser;
@@ -56,12 +59,21 @@ struct Options {
     control: bool,
     #[command(subcommand)]
     mode: Option<CliMode>,
-    /// Optional WAV to load on startup.
+    /// Optional WAV or .daw project to load on startup.
     wav: Option<PathBuf>,
 }
 
 #[derive(clap::Subcommand)]
 enum CliMode {
+    /// Time-align a local vocal WAV offline. Paths can be relative or absolute.
+    Sync {
+        #[command(flatten)]
+        request: studio_control::SyncVocal,
+        #[arg(long, default_value_t = 120.)]
+        bpm: f64,
+    },
+    /// Render a portable project without a sound device.
+    Export(export::Bounce),
     /// Download, check and run native models.
     Model {
         #[command(subcommand)]
@@ -84,6 +96,8 @@ enum CliMode {
 async fn main() -> anyhow::Result<()> {
     let opts = Options::parse();
     match opts.mode {
+        Some(CliMode::Sync { request, bpm }) => vocal::offline(request, bpm)?,
+        Some(CliMode::Export(req)) => req.execute()?,
         Some(CliMode::ModelWorker) => native_audio::worker(&studio_control::home()?)?,
         Some(CliMode::Model { command }) => {
             tokio::task::spawn_blocking(move || model_cli::execute(command)).await??
@@ -164,22 +178,37 @@ impl Sampler {
             Ok(engine) => {
                 // A new stream may have a different sample rate. Rebuild the
                 // rack only once we actually have a replacement output.
-                self.project_epoch += 1;
-                self.rack = ChannelRack::default();
-                self.timeline = playlist::Timeline::default();
-                self.desk = Default::default();
-                self.current_clip = None;
-                self.wave = None;
-                self.engine = Some(engine);
-                self.load(self.source.clone());
+                if self.project_epoch > 0
+                    || !self.rack.is_empty()
+                    || self.rack.playlist().length() > 0
+                {
+                    let rate = engine.sample_rate();
+                    let staged = self.rack.session().convert(rate).and_then(|v| v.restore());
+                    if let Err(e) = staged.and_then(|r| {
+                        self.engine = Some(engine);
+                        self.mount(r)
+                    }) {
+                        self.engine = None;
+                        self.error = Some(e.to_string());
+                    }
+                } else {
+                    self.project_epoch += 1;
+                    self.engine = Some(engine);
+                    self.load(self.source.clone());
+                }
             }
-            Err(err) => self.error = Some(format!("Нет аудиовыхода · {err}")),
+            Err(err) => {
+                if self.project_epoch == 0 {
+                    self.project_epoch += 1;
+                    self.load(self.source.clone());
+                }
+                self.error = Some(format!("Нет аудиовыхода · {err}"));
+            }
         }
     }
 
     fn load(&mut self, source: Option<PathBuf>) {
-        let Some(engine) = &self.engine else { return };
-        let rate = engine.sample_rate();
+        let rate = self.rate();
         let (tx, rx) = mpsc::channel();
         self.loading = Some(rx);
         self.error = None;
@@ -206,16 +235,15 @@ impl Sampler {
     }
 
     fn poll(&mut self) {
-        let Some(engine) = &mut self.engine else {
-            return;
-        };
-        engine.collect_retired();
-        if engine.failed() {
-            self.error = Some("Потеряно соединение с аудиоустройством".into());
-            // A failed device cannot keep playing its rack loop; clear only the
-            // local flag. Reconnect rebuilds a fresh rack for the new rate.
-            self.rack.stop_without_command();
-            return;
+        if let Some(engine) = &mut self.engine {
+            engine.collect_retired();
+            if engine.failed() {
+                self.error = Some("Потеряно соединение с аудиоустройством".into());
+                // A failed device cannot keep playing its rack loop; clear only the
+                // local flag. Reconnect rebuilds a fresh rack for the new rate.
+                self.rack.stop_without_command();
+                return;
+            }
         }
         let Some(rx) = &self.loading else { return };
         let received = match rx.try_recv() {
@@ -240,13 +268,9 @@ impl Sampler {
             clip,
             kit,
         } = prepared;
-        let Some(engine) = self.engine.as_mut() else {
-            self.error = Some("Нет аудиовыхода".into());
-            return;
-        };
-        // Clone is cheap (shared PCM); the legacy install consumes one handle
-        // and the current handle/row keep the buffer alive for the rack.
-        if let Err(err) = engine.install(clip.clone()) {
+        if let Some(engine) = self.engine.as_mut()
+            && let Err(err) = engine.install(clip.clone())
+        {
             self.error = Some(err.to_string());
             return;
         }

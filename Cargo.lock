@@ -217,11 +217,13 @@ dependencies = [
  "anyhow",
  "audioadapter-buffers",
  "cpal",
+ "hound",
  "midi_utils",
  "project_model",
  "rtrb",
  "rubato",
  "symphonia",
+ "tempfile",
 ]
 
 [[package]]
@@ -2869,6 +2871,9 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 [[package]]
 name = "project_model"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "pxfm"
@@ -3964,11 +3969,14 @@ dependencies = [
  "audio_engine",
  "clap",
  "eframe",
+ "hound",
  "midi_utils",
  "native_audio",
  "project_model",
  "rfd",
+ "serde",
  "serde_json",
+ "sha2",
  "studio_control",
  "tempfile",
  "tokio",
