@@ -268,7 +268,7 @@ impl Inserts {
                 bpm: s.rack.bpm(),
                 rate: p.rate,
             };
-            let duration = clock.wav_ticks(p.target.start, clip.frames().len() as u64);
+            let duration = clock.clip_ticks(p.target.start, &clip, 0);
             let asset = s.rack.keep_audio(p.name.clone(), wave, clip);
             let source = ClipSource::Audio {
                 asset,

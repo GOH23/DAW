@@ -37,9 +37,10 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     for name in [
         "daw_create",
+        "daw_audio",
         "daw_place",
         "daw_arrangement",
         "daw_mixer",
@@ -53,6 +54,37 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
         let properties = &tool["inputSchema"]["properties"];
         assert!(properties["beat"].is_object());
         assert!(properties["tick"].is_object());
+    }
+    for (name, keys) in [
+        (
+            "daw_create",
+            &[
+                "language",
+                "steps",
+                "dry_run",
+                "variation",
+                "negative_prompt",
+            ][..],
+        ),
+        (
+            "daw_audio",
+            &[
+                "mode",
+                "clip",
+                "anchor_ms",
+                "target_tick",
+                "peak_db",
+                "bars",
+            ][..],
+        ),
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        for key in keys {
+            assert!(
+                tool["inputSchema"]["properties"][*key].is_object(),
+                "{name} {key}"
+            );
+        }
     }
     assert!(tools.iter().any(|t| t["name"] == "daw_native_render"
         && t["inputSchema"]["properties"]["model"]["type"] == "string"));
@@ -187,4 +219,39 @@ fn cli_rejects_ambiguous_music_requests_before_connecting() {
         assert_eq!(result.status.code(), Some(2), "{args:?}");
     }
     assert!(root.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn offline_analysis_and_alignment_do_not_require_weights_or_a_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.wav");
+    std::fs::write(&file, include_bytes!("../assets/Orbit.wav")).unwrap();
+    let call = |mode: &str, options: &[&str]| {
+        let output = Command::new(EXE)
+            .env("DAW_HOME", dir.path())
+            .args(["model", "audio", mode, "--input"])
+            .arg(&file)
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let report = call("inspect", &[]);
+    assert_eq!(report["before"]["frames"], 88_200);
+    assert!(!dir.path().join("audio").exists());
+    let aligned = call(
+        "align",
+        &["--anchor-ms", "100", "--target-tick", "960", "--bpm", "120"],
+    );
+    assert_eq!(aligned["after"]["frames"], 105_840);
+    let looped = call("loop", &["--bars", "1", "--bpm", "174.2"]);
+    assert_eq!(looped["after"]["frames"], 60_758);
+    assert_ne!(aligned["file"], looped["file"]);
+    assert!(std::fs::read(&file).unwrap().as_slice() == include_bytes!("../assets/Orbit.wav"));
+    assert!(!dir.path().join("models").exists());
 }

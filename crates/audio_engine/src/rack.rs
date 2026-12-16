@@ -88,6 +88,7 @@ mod tests {
 
     fn clip(level: f32, frames: usize) -> Clip {
         Clip {
+            original: None,
             frames: vec![[level, -level]; frames].into(),
             rate: 48_000,
         }

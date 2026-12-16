@@ -281,6 +281,7 @@ mod tests {
 
     fn clip(rate: u32, frames: usize) -> Clip {
         Clip {
+            original: None,
             frames: vec![[0.25, -0.25]; frames].into(),
             rate,
         }

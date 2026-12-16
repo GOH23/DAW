@@ -123,7 +123,7 @@ impl Profile {
             .spawn()
             .with_context(|| format!("{} · проверьте установку CLI и PATH", self.label()))?;
         let text = format!(
-            "Use only the daw MCP server to work with the open studio. First check daw_status. Use daw_create for music, vocal, sample, melody or stems. Wait for the matching native.id to finish. Only if the user requested arrangement changes, inspect daw_arrangement, set requested tempo with daw_tempo before placing WAVs, use daw_place and confirm completion in daw_status.placement. Use daw_nudge for requested timing corrections. Never use shell commands. Reply in the user's language.\n\n{prompt}\n"
+            "Use only the daw MCP server to work with the open studio. First check daw_status. Use daw_create for music, vocal, sample, melody or stems. Wait for the matching native.id to finish. Check takes[].analysis. Use daw_audio for WAV inspection or requested cleanup and poll audio_lab for the matching id. Only if the user requested arrangement changes, inspect daw_arrangement, set requested tempo with daw_tempo before placing WAVs, use daw_place and confirm completion in daw_status.placement. Use daw_nudge for requested timing corrections. Never use shell commands. Reply in the user's language.\n\n{prompt}\n"
         );
         let mut stdin = child.stdin.take().context("CLI stdin unavailable")?;
         let (sent, output) = tokio::join!(

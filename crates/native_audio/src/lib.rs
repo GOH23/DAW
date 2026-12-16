@@ -1,6 +1,9 @@
 //! Native studio tasks. No network during inference and no work in the audio callback.
+pub mod audio;
 mod catalog;
+mod generation;
 mod gguf;
+pub use generation::Generation;
 mod melody;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -24,20 +27,36 @@ pub struct Request {
     pub bpm: f64,
     pub cpu: bool,
     pub input: Option<PathBuf>,
+    #[serde(default)]
+    pub generation: Generation,
 }
 
 #[derive(Debug, Default)]
 pub struct Output {
+    pub analysis: Vec<audio::Report>,
     pub files: Vec<PathBuf>,
     pub abc: Option<String>,
+}
+
+pub const SATURATED_TAKE: &str = "Дубль отброшен. Не менее 10 % кадров у предела уровня. Измените seed или увеличьте длительность.";
+
+fn check_take(model: Model, report: &audio::Report) -> Result<()> {
+    // Check staged files before any of the take reaches the library.
+    // Demixing preserves the user's material, including loud or silent stems.
+    ensure!(
+        model.separation() || report.full_scale_frames * 10 < report.frames,
+        SATURATED_TAKE
+    );
+    Ok(())
 }
 
 impl Request {
     pub fn validate(&self) -> Result<Model> {
         let m = find(&self.id)?;
+        self.validate_controls(m)?;
         ensure!(
-            m.separation() || self.input.is_none(),
-            "WAV нужен только для demucs"
+            !m.native_rust() || self.input.is_none(),
+            "Эта модель не принимает WAV"
         );
         if m.native_rust() || m.separation() {
             ensure!(
@@ -79,11 +98,6 @@ impl Request {
             ensure!(
                 m.vocals() || self.lyrics.is_empty(),
                 "Эта модель не принимает слова"
-            );
-            ensure!(
-                (1..=m.max_seconds()).contains(&self.seconds),
-                "Длина от 1 до {} секунд",
-                m.max_seconds()
             );
         }
         Ok(m)
@@ -177,9 +191,20 @@ pub fn run(
     wavs.retain(|f| f.path().extension().is_some_and(|s| s == "wav"));
     wavs.sort_by_key(|f| f.file_name());
     ensure!(
-        wavs.len() == if model.separation() { 4 } else { 1 },
+        wavs.len()
+            == if model.separation() && !job.generation.vocals_only {
+                4
+            } else {
+                1
+            },
         "Не получен полный набор WAV"
     );
+    for file in &wavs {
+        progress(None)?;
+        let report = audio::inspect(&file.path())?;
+        check_take(model, &report)?;
+        result.analysis.push(report);
+    }
     let token = folder.file_name().unwrap().to_string_lossy();
     for file in wavs {
         let out = audio.join(format!(
@@ -255,6 +280,7 @@ mod tests {
             cpu: true,
             seconds: 10,
             input: None,
+            generation: Generation::default(),
         }
     }
     #[test]
@@ -292,6 +318,99 @@ mod tests {
         req.lyrics = "а".repeat(90);
         assert!(req.validate().is_err());
     }
+    #[test]
+    fn flash_token_boundary_is_trimmed_to_exact_bars_without_pitch_change() {
+        let mut j = job("flash-q4");
+        j.prompt = "anthem".into();
+        j.bpm = 174.2;
+        j.lyrics = "Выше крыш".into();
+        j.generation = Generation {
+            bars: Some(4),
+            steps: Some(12),
+            language: Some("ru".into()),
+            ..Default::default()
+        };
+        let m = j.validate().unwrap();
+        assert_eq!(j.inference_duration(m), 5.52);
+        for rate in [44100, 48000] {
+            let frames = (j.duration() * rate as f64).round() as usize;
+            for n in [frames - 300, frames + 400] {
+                let mut pcm = vec![0.5; n * 2];
+                j.align_mix(&mut pcm, rate, 2);
+                assert_eq!(pcm.len(), frames * 2);
+                assert_eq!(pcm[1000], 0.5);
+                assert_eq!(pcm[frames * 2 - 1], 0.);
+            }
+        }
+        j.generation.steps = Some(0);
+        assert!(j.validate().is_err());
+        j.generation.steps = None;
+        j.generation.language = Some("ru\nabc".into());
+        assert!(j.validate().is_err());
+        j.generation.language = None;
+        j.generation.bars = Some(u32::MAX);
+        assert!(j.validate().is_err());
+    }
+
+    #[test]
+    fn short_sfx_use_context_and_keep_the_requested_length() {
+        let mut j = job("stable-sfx");
+        j.prompt = "dry drum loop".into();
+        j.bpm = 174.2;
+        j.generation.bars = Some(1);
+        let m = j.validate().unwrap();
+        assert_eq!(j.inference_duration(m), 2.);
+        let mut samples = vec![0.4; 88200];
+        j.align_mix(&mut samples, 44100, 1);
+        assert_eq!(samples.len(), 60758);
+        assert_eq!(samples[60757], 0.);
+        j.generation.bars = None;
+        j.seconds = 1;
+        assert_eq!(j.inference_duration(m), 2.);
+        j.align_mix(&mut samples, 44100, 1);
+        assert_eq!(samples.len(), 44100);
+    }
+
+    #[test]
+    fn reject_saturated_generations_but_allow_transients_and_source_stems() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("sfx.wav");
+        let mut samples = vec![0.25; 1000];
+        samples[..100].fill(-1.);
+        write_audio(&wav, &samples, 44100, 1).unwrap();
+        let mut report = audio::inspect(&wav).unwrap();
+        let model = find("stable-sfx").unwrap();
+        assert_eq!(
+            check_take(model, &report).unwrap_err().to_string(),
+            SATURATED_TAKE
+        );
+        check_take(find("demucs").unwrap(), &report).unwrap();
+        report.full_scale_frames = 1;
+        check_take(model, &report).unwrap();
+    }
+
+    #[test]
+    fn native_options_are_validated_for_the_specific_model() {
+        let mut j = job("stable-sfx");
+        j.prompt = "clap".into();
+        j.generation.negative_prompt = Some("reverb".into());
+        j.generation.variation = Some(0.5);
+        assert!(j.validate().is_err());
+        let wav = tempfile::NamedTempFile::new().unwrap();
+        j.input = Some(wav.path().into());
+        assert!(j.validate().is_ok());
+        j.generation.variation = Some(1.1);
+        assert!(j.validate().is_err());
+        j.generation.variation = None;
+        assert!(j.validate().is_err());
+        j.input = None;
+        j.id = "flash-q4".into();
+        assert!(j.validate().is_err());
+        j.id = "melody".into();
+        j.prompt.clear();
+        assert!(j.validate().is_err());
+    }
+
     #[test]
     fn bad_pcm_is_rejected_before_publication() {
         let dir = tempfile::tempdir().unwrap();

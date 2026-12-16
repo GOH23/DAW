@@ -177,13 +177,17 @@ pub(super) fn run(model: Model, path: &Path, job: &Request, folder: &Path) -> Re
         let raw = (api.request_create)();
         ensure!(!raw.is_null(), "Недостаточно памяти для запроса");
         let req = Handle(raw, api.request_free);
-        if model.separation() {
-            let clip =
-                audio_engine::load_wav(job.input.as_deref().context("Выберите WAV")?, 44_100)?;
+        if let Some(path) = &job.input {
+            let clip = audio_engine::load_wav(path, 44_100)?;
             let frames = clip.frames();
+            // The playback resampler rounds up to keep the very last sample.
+            // A standalone stem should use the nearest frame at the model rate.
+            let (n, rate) = clip.source_length();
+            let nearest = (n as f64 * 44_100. / f64::from(rate)).round() as usize;
+            let frames = &frames[..nearest.clamp(1, frames.len())];
             ensure!(
-                frames.len() <= 44_100 * 300,
-                "Для разделения выберите WAV до пяти минут"
+                frames.len() <= 44_100 * if model.separation() { 300 } else { 30 },
+                "Исходный WAV слишком длинный. Для вариации доступно до 30 с, для стемов до 5 минут"
             );
             api.check((api.request_set_audio)(
                 req.0,
@@ -192,14 +196,43 @@ pub(super) fn run(model: Model, path: &Path, job: &Request, folder: &Path) -> Re
                 44_100,
                 2,
             ))?;
-        } else {
+        }
+        if !model.separation() {
             let text = CString::new(job.prompt.as_str())?;
             api.check((api.request_set_text)(req.0, text.as_ptr(), null()))?;
             let set = |k: &CStr, v: &str| -> Result<()> {
                 let value = CString::new(v)?;
                 api.check((api.request_set_option)(req.0, k.as_ptr(), value.as_ptr()))
             };
-            set(c"duration_sec", &job.seconds.to_string())?;
+            set(c"duration_sec", &job.inference_duration(model).to_string())?;
+            let controls = &job.generation;
+            if let Some(n) = controls.steps {
+                let key = if model.family == "moss_soundeffect" {
+                    c"num_steps"
+                } else {
+                    c"num_inference_steps"
+                };
+                set(key, &n.to_string())?;
+            }
+            if let Some(lang) = &controls.language
+                && lang != "auto"
+            {
+                set(c"language", lang)?;
+            }
+            if model.family == "ace_step" {
+                set(c"bpm", &job.bpm.round().to_string())?;
+            }
+            if let Some(negative) = &controls.negative_prompt {
+                set(c"negative_prompt", negative)?;
+                if model.family == "stable_audio" {
+                    // audio.cpp skips the entire negative branch at CFG 1.
+                    set(c"guidance_scale", "1.2")?;
+                }
+            }
+            if let Some(strength) = controls.variation {
+                set(c"audio_input_kind", "init_audio")?;
+                set(c"init_noise_level", &strength.to_string())?;
+            }
             set(c"seed", &job.seed.to_string())?;
             if !job.lyrics.trim().is_empty() {
                 set(c"lyrics", &job.lyrics)?;
@@ -226,6 +259,9 @@ pub(super) fn run(model: Model, path: &Path, job: &Request, folder: &Path) -> Re
                 ))?;
                 ensure!(!id.is_null(), "Неизвестный стем");
                 let label = CStr::from_ptr(id).to_str()?;
+                if job.generation.vocals_only && label != "vocals" {
+                    continue;
+                }
                 ensure!(
                     label.len() <= 48
                         && label
@@ -252,6 +288,25 @@ pub(super) fn run(model: Model, path: &Path, job: &Request, folder: &Path) -> Re
                 "Неверный формат аудио модели"
             );
             let pcm = std::slice::from_raw_parts(data, frames * channels as usize);
+            let mut adjusted;
+            let peak = pcm.iter().fold(0f32, |max, x| max.max(x.abs()));
+            let adjust_length =
+                job.generation.bars.is_some() || job.inference_duration(model) > job.duration();
+            let pcm = if adjust_length || (!model.separation() && peak > 1.) {
+                // Keep transients intact instead of hard clipping generated mixes.
+                adjusted = pcm.to_vec();
+                if peak > 1. {
+                    for sample in &mut adjusted {
+                        *sample *= 0.98 / peak;
+                    }
+                }
+                if adjust_length {
+                    job.align_mix(&mut adjusted, rate as u32, channels as usize);
+                }
+                &adjusted[..]
+            } else {
+                pcm
+            };
             write_audio(
                 &folder.join(format!("{name}.wav")),
                 pcm,

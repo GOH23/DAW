@@ -94,6 +94,10 @@ pub struct Create {
     /// Music = instrumental, sample = one-shot SFX, vocal = sung lyrics, melody = one-bar WAV + ABC, stems = split a mix.
     #[arg(value_enum)]
     pub kind: Kind,
+    /// Validate without starting a render. Returns timing, missing models, seeds and a vocal length estimate.
+    #[arg(long)]
+    #[serde(default)]
+    pub dry_run: bool,
     /// Optional compatible installed model. Defaults to automatic selection.
     #[arg(long)]
     pub model: Option<String>,
@@ -110,7 +114,7 @@ pub struct Create {
     /// Duration in seconds instead of bars. Sample defaults to 2s.
     #[arg(long, conflicts_with = "bars")]
     pub seconds: Option<u32>,
-    /// Music or vocal duration in 4/4 bars at project tempo, rounded to whole seconds.
+    /// Exact 4/4 bars at project tempo. For sample this requests a rhythmic loop.
     #[arg(long)]
     pub bars: Option<u32>,
     /// Number of sequential takes, 1..4. Each increments seed. Not for stems.
@@ -119,9 +123,60 @@ pub struct Create {
     pub takes: Option<u32>,
     #[arg(long)]
     pub seed: Option<u32>,
-    /// Existing library WAV, only for stems.
+    /// Existing library WAV. Required for stems and Stable Audio variations.
     #[arg(long)]
     pub clip: Option<String>,
+    /// Lyric language for vocals, e.g. ru, ja, en. Defaults to automatic.
+    #[arg(long)]
+    pub language: Option<String>,
+    /// Optional diffusion step count. Omit for the model default.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=200))]
+    #[schemars(range(min = 1, max = 200))]
+    pub steps: Option<u32>,
+    /// Sounds to avoid. Stable Audio and ACE-Step only.
+    #[arg(long)]
+    pub negative_prompt: Option<String>,
+    /// Stable Audio variation strength, 0 retains the most source detail, 1 starts from noise.
+    #[arg(long, requires = "clip")]
+    #[schemars(range(min = 0, max = 1))]
+    pub variation: Option<f32>,
+}
+
+#[derive(
+    Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, clap::ValueEnum, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioMode {
+    Inspect,
+    Align,
+    Oneshot,
+    Vocal,
+    Normalize,
+    Loop,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Audio {
+    /// Inspect only, trim a oneshot, clean a vocal without moving it, normalize, or cut/repeat a loop.
+    #[arg(value_enum)]
+    pub mode: AudioMode,
+    /// Exact WAV name from daw_clips.
+    #[arg(long)]
+    pub clip: String,
+    /// For align only. Point in input WAV in ms. Omit to use the first audible signal.
+    #[arg(long)]
+    pub anchor_ms: Option<f64>,
+    /// For align only. Position relative to WAV start, in ticks. 960 ticks per beat. Default 0.
+    #[arg(long)]
+    pub target_tick: Option<u32>,
+    /// Target peak dBFS for edits (default -3). Omit for inspect and align.
+    #[arg(long, allow_negative_numbers = true)]
+    #[schemars(range(min=-24,max=0))]
+    pub peak_db: Option<f32>,
+    /// Loop length in project bars (loop only, default 1).
+    #[arg(long)]
+    pub bars: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
@@ -243,6 +298,8 @@ pub enum Command {
     Mixer(MixEdit),
     /// Create music, vocals, samples, melodies or stems with installed models.
     Create(Create),
+    /// Analyze or prepare a library WAV. Poll daw_status.audio_lab.
+    Audio(Audio),
     /// Play the current clip from the beginning.
     Play,
     /// Start Pattern or Song playback in the open studio.

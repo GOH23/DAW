@@ -95,6 +95,10 @@ pub fn describe(command: &Command) -> (&'static str, String) {
                     .map_or_else(String::new, |v| format!(" · {}", crate::mixer::bus_name(v)))
             ),
         ),
+        Command::Audio(r) => (
+            "Обработка WAV",
+            format!("{} · {}", crate::lab::label(r.mode), r.clip),
+        ),
         Command::Create(r) => {
             let what = match r.kind {
                 Kind::Music => "Музыка",
@@ -104,8 +108,17 @@ pub fn describe(command: &Command) -> (&'static str, String) {
                 Kind::Stems => "Стемы",
             };
             let mut details = Vec::new();
+            if r.dry_run {
+                details.push("Проверка без рендера".into());
+            }
             if let Some(model) = &r.model {
                 details.push(model.clone());
+            }
+            if let Some(code) = &r.language {
+                details.push(code.clone());
+            }
+            if let Some(value) = r.variation {
+                details.push(format!("Вариация {value:.0}%", value = value * 100.));
             }
             if let Some(bars) = r.bars {
                 details.push(format!("{bars} такт."));

@@ -87,11 +87,7 @@ impl Scale {
                     return next;
                 };
                 let offset = (offset_frames as f64 / self.clock.frames_per_tick()).round() as Tick;
-                (
-                    offset,
-                    self.clock
-                        .wav_ticks(p.start, clip.frames().len() as u64 - offset_frames),
-                )
+                (offset, self.clock.clip_ticks(p.start, clip, offset_frames))
             }
         };
         let min = self.grid.min(p.length);
@@ -427,7 +423,7 @@ impl Sampler {
                 return Err("Дождитесь загрузки WAV".into());
             }
             let clip = self.current_clip.clone().ok_or("Сначала откройте WAV")?;
-            let length = scale.clock.wav_ticks(start, clip.frames().len() as u64);
+            let length = scale.clock.clip_ticks(start, &clip, 0);
             let name = wav_label(self.source.as_deref());
             let wave = self.wave.clone().ok_or("Сначала откройте WAV")?;
             let asset = self.rack.keep_audio(name, wave, clip);
@@ -782,7 +778,7 @@ impl Sampler {
         if let Some((wav, lane, start)) = &drop_point
             && hit.dnd_release_payload::<WavDrop>().is_some()
         {
-            let length = scale.clock.wav_ticks(*start, wav.1.frames().len() as u64);
+            let length = scale.clock.clip_ticks(*start, &wav.1, 0);
             let asset = self
                 .rack
                 .keep_audio(wav.0.clone(), wav.2.clone(), wav.1.clone());
@@ -972,8 +968,7 @@ impl Sampler {
             }
         }
         if let Some((wav, lane, start)) = drop_point {
-            let width =
-                scale.clock.wav_ticks(start, wav.1.frames().len() as u64) as f32 * scale.pixels;
+            let width = scale.clock.clip_ticks(start, &wav.1, 0) as f32 * scale.pixels;
             let pos = pos2(scale.x(left, start), lane_rect(lane).top() + 2.);
             let rect = Rect::from_min_size(pos, vec2(width, h - 4.));
             clipped.painter().rect(
@@ -1068,7 +1063,7 @@ mod tests {
         let start = 2 * BAR_TICKS + 137;
         let p = Placement {
             start,
-            length: scale.clock.wav_ticks(start, clip.frames().len() as u64),
+            length: scale.clock.clip_ticks(start, &clip, 0),
             source: ClipSource::Audio {
                 asset: rack.keep_audio("keys".into(), Waveform::new(&clip, 48000), clip),
                 offset_frames: 0,
@@ -1088,7 +1083,7 @@ mod tests {
     fn wav_crop_is_in_output_frames_and_cannot_extend_past_the_file() {
         let mut rack = ChannelRack::default();
         let clip = crate::factory::kit(48000).unwrap().remove(0);
-        let length = scale().clock.wav_ticks(PPQ, clip.frames().len() as u64);
+        let length = scale().clock.clip_ticks(PPQ, &clip, 0);
         let asset = rack.keep_audio("keys".into(), Waveform::new(&clip, 48000), clip);
         let p = Placement {
             start: PPQ,

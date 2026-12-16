@@ -2,6 +2,7 @@ use super::*;
 
 fn load(frames: usize) -> Command {
     Command::Load(Clip {
+        original: None,
         frames: vec![[0.75, -0.25]; frames].into(),
         rate: 48000,
     })
@@ -109,6 +110,7 @@ use project_model::{ChannelId, Note, PPQ, Pattern};
 /// afterwards, so every trigger frame is directly observable in the output.
 fn mark_clip() -> Clip {
     Clip {
+        original: None,
         frames: vec![[0.5, -0.5], [0.25, -0.25]].into(),
         rate: 48_000,
     }
@@ -117,6 +119,7 @@ fn mark_clip() -> Clip {
 /// 500-frame constant clip used to check fades and ordinary WAV playback.
 fn long_clip() -> Clip {
     Clip {
+        original: None,
         frames: vec![[0.75, -0.25]; 500].into(),
         rate: 48_000,
     }
@@ -125,6 +128,7 @@ fn long_clip() -> Clip {
 /// Ten-second clip: stays active across a whole 96 000-frame bar at 120 BPM.
 fn sustain_clip() -> Clip {
     Clip {
+        original: None,
         frames: vec![[0.75, -0.25]; 100_000].into(),
         rate: 48_000,
     }
@@ -674,6 +678,7 @@ use crate::{MAX_VOICES, Rack};
 /// Constant stereo clip of `frames` samples at 48 kHz.
 fn constant_clip(frames: usize, left: f32, right: f32) -> Clip {
     Clip {
+        original: None,
         frames: vec![[left, right]; frames].into(),
         rate: 48_000,
     }
@@ -889,6 +894,7 @@ fn two_note_ons_on_one_channel_same_frame_start_one_voice_each() {
 #[test]
 fn multi_channel_rack_output_is_identical_across_block_partitions() {
     let vary_left = Clip {
+        original: None,
         frames: (0..3000)
             .map(|i| [((i % 8) + 1) as f32 * 0.0625, -0.25])
             .collect::<Vec<[f32; 2]>>()
@@ -896,6 +902,7 @@ fn multi_channel_rack_output_is_identical_across_block_partitions() {
         rate: 48_000,
     };
     let vary_right = Clip {
+        original: None,
         frames: (0..2500)
             .map(|i| [-0.125, ((i % 4) + 1) as f32 * 0.0625])
             .collect::<Vec<[f32; 2]>>()
@@ -1995,6 +2002,7 @@ fn empty_clip_missing_channel_and_release_overflow_are_handled_without_panics() 
     rack.insert(
         ChannelId(1),
         Clip {
+            original: None,
             frames: Vec::new().into(),
             rate: 44_100,
         },
@@ -2002,6 +2010,7 @@ fn empty_clip_missing_channel_and_release_overflow_are_handled_without_panics() 
     rack.insert(
         ChannelId(2),
         Clip {
+            original: None,
             frames: vec![[0.5, -0.5]; 4].into(),
             rate: 44_100,
         },
@@ -2096,6 +2105,7 @@ fn pitched_notes_change_actual_pcm_and_remain_independent_of_block_size() {
             .map(|i| [0.3 * (i as f32 * std::f32::consts::TAU * 220. / 48000.).sin(); 2])
             .collect();
         let clip = Clip {
+            original: None,
             frames: frames.into(),
             rate: 48000,
         };

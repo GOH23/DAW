@@ -15,6 +15,23 @@ pub enum Action {
     },
     /// Compare installed weights with the pinned SHA-256.
     Verify { id: String },
+    /// Inspect or prepare a WAV without opening the studio.
+    Audio {
+        #[arg(value_enum)]
+        mode: studio_control::AudioMode,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, allow_negative_numbers = true)]
+        peak_db: Option<f32>,
+        #[arg(long)]
+        anchor_ms: Option<f64>,
+        #[arg(long)]
+        target_tick: Option<u32>,
+        #[arg(long)]
+        bars: Option<u32>,
+        #[arg(long, default_value_t = 120.)]
+        bpm: f64,
+    },
     /// Render to the local WAV library. No studio window or server needed.
     Run {
         id: String,
@@ -24,6 +41,18 @@ pub enum Action {
         lyrics: String,
         #[arg(long, default_value_t = 10)]
         seconds: u32,
+        /// Exact 4/4 bars at --bpm, instead of --seconds.
+        #[arg(long, conflicts_with = "seconds")]
+        bars: Option<u32>,
+        #[arg(long)]
+        steps: Option<u32>,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long)]
+        negative_prompt: Option<String>,
+        /// Stable Audio variation strength, from 0 to 1.
+        #[arg(long, requires = "input")]
+        variation: Option<f32>,
         #[arg(long, default_value_t = 7)]
         seed: u32,
         #[arg(long, default_value_t = 120.)]
@@ -59,11 +88,29 @@ pub fn execute(action: Action) -> Result<()> {
             json!({"file":file,"sha256":m.sha256})
         }
         Action::Verify { id } => json!({"file":find(&id)?.verify(&home,&mut |_|Ok(()))?}),
+        Action::Audio {
+            mode,
+            input,
+            peak_db,
+            anchor_ms,
+            target_tick,
+            bars,
+            bpm,
+        } => {
+            let job = crate::lab::Job::new(mode, peak_db, bars, bpm, anchor_ms, target_tick)?;
+            let out = job.execute(&home, &input)?;
+            json!({"file":out.file,"before":out.before,"after":out.after})
+        }
         Action::Run {
             id,
             prompt,
             lyrics,
             seconds,
+            bars,
+            steps,
+            language,
+            negative_prompt,
+            variation,
             seed,
             bpm,
             input,
@@ -80,10 +127,18 @@ pub fn execute(action: Action) -> Result<()> {
                     bpm,
                     input,
                     cpu,
+                    generation: native_audio::Generation {
+                        bars,
+                        steps,
+                        language,
+                        negative_prompt,
+                        variation,
+                        ..Default::default()
+                    },
                 },
                 |_| Ok(()),
             )?;
-            json!({"files":out.files,"abc":out.abc})
+            json!({"files":out.files,"abc":out.abc,"analysis":out.analysis})
         }
     };
     println!("{result}");

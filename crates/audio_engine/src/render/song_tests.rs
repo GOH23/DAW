@@ -6,6 +6,7 @@ const RATE: u32 = 48_000;
 const BEAT: usize = 24_000;
 fn pcm(samples: Vec<[f32; 2]>) -> Clip {
     Clip {
+        original: None,
         frames: samples.into(),
         rate: RATE,
     }

@@ -23,9 +23,17 @@ const MAX_FRAMES: usize = 48_000 * 605;
 pub struct Clip {
     pub(super) frames: Arc<[[f32; 2]]>,
     pub(super) rate: u32,
+    pub(super) original: Option<(u64, u32)>,
 }
 
 impl Clip {
+    /// Frame count and rate before conversion to the output device. Musical
+    /// length is measured here, so ceil in resampling cannot add a MIDI tick.
+    pub fn source_length(&self) -> (u64, u32) {
+        self.original
+            .unwrap_or((self.frames.len() as u64, self.rate))
+    }
+
     /// Borrow the immutable stereo frames (`[left, right]` per frame).
     pub fn frames(&self) -> &[[f32; 2]] {
         &self.frames
@@ -136,6 +144,7 @@ pub fn decode(input: Box<dyn MediaSource>, output_rate: u32) -> Result<Clip> {
     Ok(Clip {
         frames,
         rate: output_rate,
+        original: (rate != output_rate).then_some((n as u64, rate)),
     })
 }
 
@@ -171,6 +180,13 @@ mod tests {
         assert_eq!(clip.frames.len(), 4800);
         assert!(clip.frames.iter().all(|[l, r]| l == r));
         assert!((clip.frames[2400][0] - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn fractional_bar_preserves_its_source_frame_count() {
+        let clip = decode(pcm(1, &vec![0; 60758]), 48000).unwrap();
+        assert_eq!(clip.frames().len(), 66132);
+        assert_eq!(clip.source_length(), (60758, 44100));
     }
 
     #[test]

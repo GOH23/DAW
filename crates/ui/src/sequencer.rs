@@ -56,6 +56,14 @@ impl ClipClock {
         (tick as f64 * 60. * f64::from(self.rate) / (self.bpm * PPQ as f64)).round() as u64
     }
 
+    pub fn clip_ticks(self, start: Tick, clip: &audio_engine::Clip, offset: u64) -> Tick {
+        if offset == 0 {
+            let (frames, rate) = clip.source_length();
+            return Self { rate, ..self }.wav_ticks(start, frames);
+        }
+        self.wav_ticks(start, (clip.frames().len() as u64).saturating_sub(offset))
+    }
+
     /// An exact musical interval can be rendered at zero or at the target
     /// position. The two rounded frame counts can differ by one. Accept both
     /// so duplicates stay on the grid, but cover any genuine trailing audio.

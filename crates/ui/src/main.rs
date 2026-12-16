@@ -6,6 +6,7 @@ mod creation;
 mod design;
 mod factory;
 mod flash;
+mod lab;
 mod mixer;
 mod model_cli;
 mod models;

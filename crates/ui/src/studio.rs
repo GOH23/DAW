@@ -21,6 +21,7 @@ pub struct Studio {
     agents: Agents,
     pane: usize,
     models: Models,
+    lab: crate::lab::Lab,
     left: bool,
     right: bool,
     search: String,
@@ -47,6 +48,7 @@ impl Studio {
             agents: Agents::default(),
             pane: 0,
             models: Models::default(),
+            lab: Default::default(),
             left: true,
             right: true,
             search: String::new(),
@@ -118,14 +120,17 @@ impl Studio {
                     .map_err(anyhow::Error::msg)?;
                 return Ok(json!({"accepted":true, "bpm":s.rack.bpm()}));
             }
+            Command::Audio(req) => {
+                let path = placement::library_path(&self.library, &req.clip)?;
+                return self.lab.start(path, req, s.rack.bpm());
+            }
             Command::Create(req) => {
                 let input = req
                     .clip
                     .as_ref()
                     .map(|name| placement::library_path(&self.library, name))
                     .transpose()?;
-                let id = self.models.create(&req, input, s.rack.bpm())?;
-                return Ok(json!({"accepted":true,"id":id,"native":self.models.status()}));
+                return self.models.create(&req, input, s.rack.bpm());
             }
             Command::Mixer(edit) => {
                 anyhow::ensure!(
@@ -175,6 +180,7 @@ impl Studio {
                         })).collect::<Vec<_>>(),
                     },
                     "native":self.models.status(),
+                    "audio_lab":self.lab.status(),
                     "placement":self.inserts.status,
                 }));
             }
@@ -232,6 +238,7 @@ impl Studio {
                     seconds: request.seconds.unwrap_or(10),
                     bpm: s.rack.bpm(),
                     cpu: self.models.cpu(),
+                    generation: Default::default(),
                 })?;
                 return Ok(json!({"accepted":true,"id":id}));
             }
@@ -276,6 +283,15 @@ impl Studio {
                 status["output"].as_str().unwrap_or(""),
                 status["state"] == "failed",
             );
+        }
+        if let Some(result) = self.lab.poll() {
+            if result.is_ok() {
+                self.refresh();
+            }
+            let error = result.is_err();
+            let text = result.unwrap_or_else(|e| e);
+            self.activity.record("WAV", "Обработка", &text, error);
+            self.notice = Some(text);
         }
         if let Some(result) = self.models.poll() {
             if result.is_ok() {
@@ -423,8 +439,9 @@ impl Studio {
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
-            let w = (ui.available_width() - 6.) / 3.;
-            for (i, title) in ["Модели", "ACE API", "MCP / CLI"].iter().enumerate() {
+            ui.spacing_mut().button_padding.x = 4.;
+            let w = (ui.available_width() - 9.) / 4.;
+            for (i, title) in [(0, "Модели"), (3, "WAV"), (1, "ACE API"), (2, "MCP / CLI")] {
                 if ui.add(tab_button(title, w, self.pane == i)).clicked() {
                     self.pane = i;
                 }
@@ -443,12 +460,26 @@ impl Studio {
                 match self.pane {
                     0 => self.models.show(ui, &mut self.sampler),
                     1 => self.flash_panel(ui),
+                    3 => {
+                        if let Some(name) = self.lab.show(ui, &mut self.sampler) {
+                            self.models.queue_place(name);
+                        }
+                        self.models.destination(ui);
+                    }
                     _ if self.activity.tab == 0 => self.activity.show(ui),
                     _ => self
                         .agents
                         .show(ui, self.remote.is_some(), self.activity.tab == 2),
                 }
             });
+        if let Some(path) = self.models.lab_input.take() {
+            if self.lab.busy() {
+                self.notice = Some("Дождитесь обработки WAV".into());
+            } else {
+                self.lab.select(Some(path));
+                self.pane = 3;
+            }
+        }
         if let Some(req) = self.models.place.take() {
             match self
                 .inserts

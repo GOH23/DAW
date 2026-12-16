@@ -57,6 +57,17 @@ pub struct Models {
     use_bars: bool,
     isolate: bool,
     bar: u32,
+    beat: u32,
+    tick: u32,
+    insert: u8,
+    gain_db: i8,
+    language: String,
+    steps: u32,
+    negative_prompt: String,
+    variation: bool,
+    strength: f32,
+    pub lab_input: Option<PathBuf>,
+    job_info: serde_json::Value,
     pub place: Option<Place>,
     external: Option<(Request, u32, bool)>,
     error: Option<String>,
@@ -83,6 +94,17 @@ impl Default for Models {
             use_bars: true,
             isolate: false,
             bar: 1,
+            beat: 1,
+            tick: 0,
+            insert: 0,
+            gain_db: 0,
+            language: "auto".into(),
+            steps: 0,
+            negative_prompt: String::new(),
+            variation: false,
+            strength: 0.45,
+            lab_input: None,
+            job_info: serde_json::Value::Null,
             place: None,
             external: None,
             error: None,
@@ -127,7 +149,7 @@ impl Models {
             .iter()
             .map(|t| {
                 serde_json::json!({
-                    "index":t.index,"seed":t.seed,"files":names(&t.output),"abc":t.output.abc
+                    "index":t.index,"seed":t.seed,"files":names(&t.output),"abc":t.output.abc,"analysis":t.output.analysis
                 })
             })
             .collect::<Vec<_>>();
@@ -140,8 +162,11 @@ impl Models {
             "selected": self.model.id, "installed": self.installed,
             "audio_cpp": self.runtime, "state": state, "files": files,
             "abc": self.results.first().and_then(|t|t.output.abc.as_ref()),
-            "takes":takes,"id":self.id,"progress":self.progress(),
-            "error": self.error.as_deref().map(|_|"Ошибка модели. Подробности в студии.")
+            "takes":takes,"id":self.id,"job":self.job_info,"progress":self.progress(),
+            "error": self.error.as_deref().map(|message| match message {
+                native_audio::SATURATED_TAKE => native_audio::SATURATED_TAKE,
+                _ => "Ошибка модели. Подробности в студии.",
+            })
         })
     }
 
@@ -164,15 +189,26 @@ impl Models {
         ))
     }
 
-    pub fn create(&mut self, req: &Create, input: Option<PathBuf>, bpm: f64) -> Result<u64> {
+    pub fn create(
+        &mut self,
+        req: &Create,
+        input: Option<PathBuf>,
+        bpm: f64,
+    ) -> Result<serde_json::Value> {
         self.refresh();
         let batch = Batch::plan(req, &self.installed, input, bpm, self.cpu)?;
+        let preview = batch.preview(&self.installed, self.runtime);
+        if req.dry_run {
+            return Ok(preview);
+        }
         let id = self.render_batch(batch, req.kind)?;
         if let Some((job, _, _)) = &mut self.external {
             // The form adds the task-specific description at submit time.
             job.prompt = req.prompt.clone().unwrap_or_default();
         }
-        Ok(id)
+        Ok(
+            serde_json::json!({"accepted":true,"id":id,"native":self.status(),"lyrics_may_not_fit":preview["lyrics_may_not_fit"],"suggested_vocal_bars":preview["suggested_vocal_bars"]}),
+        )
     }
 
     pub fn cpu(&self) -> bool {
@@ -247,6 +283,12 @@ impl Models {
         self.cancelled = false;
         self.results.clear();
         self.external = None;
+        self.job_info=job.as_ref().map(|b|serde_json::json!({
+            "model":b.job.id, "kind":self.task, "bpm":b.job.bpm, "bars":b.job.generation.bars,
+            "steps":b.job.generation.steps, "language":b.job.generation.language,
+            "variation":b.job.generation.variation,"isolate":b.isolate,
+            "takes":b.takes,
+        })).unwrap_or_default();
         self.id += 1;
         self.running = Some(Running {
             cancel: cancel.clone(),
@@ -296,6 +338,7 @@ impl Models {
                     .to_string();
                 if let Some(t) = self.results.last_mut().filter(|t| t.index == index) {
                     t.output.files.extend(output.files);
+                    t.output.analysis.extend(output.analysis);
                 } else {
                     self.results.push(Take {
                         index,
@@ -367,10 +410,11 @@ impl Models {
         });
         if old != self.model || old_task != self.task {
             self.external = None;
+            self.variation = false;
+            self.steps = 0;
+            // The picker edits the next request. It must not erase the last
+            // job's files or change the result observed by polling clients.
             self.refresh();
-            self.results.clear();
-            self.error = None;
-            self.cancelled = false;
             self.seconds = self.seconds.min(self.model.max_seconds());
         }
         let m = self.model;
@@ -462,14 +506,31 @@ impl Models {
                     ui.label(format!("Дублей · {count}     Seed · {}", job.seed));
                 }
                 if !m.native_rust() && !m.separation() {
-                    ui.label(format!("{} с  ·  {:.1} BPM", job.seconds, job.bpm));
+                    ui.label(format!("{:.3} с  ·  {:.1} BPM", job.duration(), job.bpm));
+                    if let Some(code) = &job.generation.language {
+                        ui.label(format!("Язык · {code}"));
+                    }
+                    if let Some(text) = &job.generation.negative_prompt {
+                        ui.label(format!("Исключить · {text}"));
+                    }
                 }
                 if idle && ui.button("Перенести настройки в форму").clicked()
                 {
                     self.prompt = job.prompt.clone();
                     self.lyrics = job.lyrics.clone();
                     self.seconds = job.seconds.clamp(1, m.max_seconds());
-                    self.use_bars = false;
+                    self.use_bars = job.generation.bars.is_some();
+                    self.bars = job.generation.bars.unwrap_or(4);
+                    self.steps = job.generation.steps.unwrap_or_default();
+                    self.negative_prompt =
+                        job.generation.negative_prompt.clone().unwrap_or_default();
+                    self.language = job
+                        .generation
+                        .language
+                        .clone()
+                        .unwrap_or_else(|| "auto".into());
+                    self.variation = job.generation.variation.is_some();
+                    self.strength = job.generation.variation.unwrap_or(0.45);
                     self.seed = job.seed;
                     self.input = job.input.clone();
                     self.takes = *count;
@@ -557,24 +618,116 @@ impl Models {
                         .desired_width(f32::INFINITY)
                         .hint_text("[Verse]\nСлова куплета…\n[Chorus]"),
                 );
+                ui.horizontal(|ui| {
+                    ui.label("Язык");
+                    egui::ComboBox::from_id_salt("lyric-language")
+                        .selected_text(language_name(&self.language))
+                        .show_ui(ui, |ui| {
+                            for code in [
+                                "auto", "ru", "ja", "en", "zh", "ko", "de", "fr", "es", "it", "pt",
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.language,
+                                    code.into(),
+                                    language_name(code),
+                                );
+                            }
+                        });
+                });
+                if let Some(bars) = creation::vocal_bars(&self.lyrics, sampler.rack.bpm()) {
+                    let seconds = bars as f64 * 240. / sampler.rack.bpm();
+                    let short = if self.use_bars {
+                        self.bars < bars
+                    } else {
+                        (self.seconds as f64) < seconds
+                    };
+                    if short {
+                        ui.colored_label(ACCENT, "Слова могут не поместиться");
+                        if seconds <= m.max_seconds() as f64 && bars <= 128 {
+                            if ui.button(format!("Дать голосу {bars} такт. · {seconds:.1} с")).on_hover_text("Примерная оценка по числу слогов и строк. Фактический ритм выбирает модель.").clicked(){
+                                self.use_bars=true;
+                                self.bars=bars;
+                            }
+                        } else {
+                            ui.small("Разделите текст на части.");
+                        }
+                    }
+                }
                 ui.checkbox(&mut self.isolate, "Выделить вокал · HTDemucs");
             }
-            if self.task != Kind::Sample {
+            {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.use_bars, true, "Такты");
+                    ui.selectable_value(
+                        &mut self.use_bars,
+                        true,
+                        if self.task == Kind::Sample {
+                            "Луп"
+                        } else {
+                            "Такты"
+                        },
+                    );
                     ui.selectable_value(&mut self.use_bars, false, "Секунды");
                     ui.colored_label(MUTED, format!("{:.1} BPM", sampler.rack.bpm()));
                 });
             }
             ui.horizontal(|ui| {
-                if self.use_bars && self.task != Kind::Sample {
+                if self.use_bars {
                     ui.label("Тактов");
                     ui.add(egui::DragValue::new(&mut self.bars).range(1..=128));
-                    let sec = (self.bars as f64 * 240. / sampler.rack.bpm()).round();
-                    ui.colored_label(MUTED, format!("≈ {sec:.0} с"));
+                    let sec = self.bars as f64 * 240. / sampler.rack.bpm();
+                    ui.colored_label(MUTED, format!("{sec:.3} с"));
                 } else {
                     ui.label("Длина");
                     ui.add(egui::Slider::new(&mut self.seconds, 1..=m.max_seconds()).suffix(" с"));
+                }
+            });
+        }
+        let supports_negative = matches!(m.family, "stable_audio" | "ace_step");
+        let stable = m.family == "stable_audio";
+        if stable {
+            ui.checkbox(&mut self.variation, "Вариация по WAV");
+            if self.variation {
+                ui.horizontal(|ui| {
+                    if ui.button("Файл…").clicked()
+                        && let Some(file) = rfd::FileDialog::new()
+                            .add_filter("WAV", &["wav"])
+                            .pick_file()
+                    {
+                        self.input = Some(file);
+                    }
+                    if ui.button("Из семплера").clicked() {
+                        self.input = None;
+                    }
+                });
+                let name = self
+                    .input
+                    .as_ref()
+                    .or(sampler.source.as_ref())
+                    .and_then(|p| p.file_name()?.to_str())
+                    .unwrap_or("Выберите WAV до 30 с");
+                ui.add(egui::Label::new(name).truncate());
+                ui.add(egui::Slider::new(&mut self.strength, 0.0..=1.).text("Изменение"));
+            }
+        }
+        if !m.native_rust() && !m.separation() {
+            ui.collapsing("Параметры генерации", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Шаги");
+                    ui.add(egui::DragValue::new(&mut self.steps).range(0..=200));
+                    if self.steps == 0 {
+                        ui.small("Авто");
+                    } else if ui.button("Авто").clicked() {
+                        self.steps = 0;
+                    }
+                });
+                if supports_negative {
+                    ui.label("Исключить из звука");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.negative_prompt)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("noise, distortion…"),
+                    );
                 }
             });
         }
@@ -597,20 +750,27 @@ impl Models {
             });
         }
         let timed = !m.separation() && !m.native_rust();
-        let bars = timed && self.task != Kind::Sample && self.use_bars;
+        let bars = timed && self.use_bars;
         let req = Create {
+            dry_run: false,
             kind: self.task,
             model: Some(m.id.into()),
             prompt: timed.then(|| self.prompt.clone()),
             lyrics: (self.task == Kind::Vocal).then(|| self.lyrics.clone()),
             clip: None,
+            variation: (stable && self.variation).then_some(self.strength),
+            steps: (timed && self.steps > 0).then_some(self.steps),
+            language: (self.task == Kind::Vocal && self.language != "auto")
+                .then(|| self.language.clone()),
+            negative_prompt: (supports_negative && !self.negative_prompt.trim().is_empty())
+                .then(|| self.negative_prompt.trim().into()),
             seed: (!m.separation()).then_some(self.seed),
             seconds: (timed && !bars).then_some(self.seconds),
             bars: bars.then_some(self.bars),
             takes: (!m.separation()).then_some(self.takes),
             isolate: self.task == Kind::Vocal && self.isolate,
         };
-        let input = if m.separation() {
+        let input = if m.separation() || req.variation.is_some() {
             self.input.clone().or_else(|| sampler.source.clone())
         } else {
             None
@@ -623,7 +783,11 @@ impl Models {
         } else if self.task == Kind::Vocal {
             "Создать вокал"
         } else if self.task == Kind::Sample {
-            "Создать семпл"
+            if bars {
+                "Создать луп"
+            } else {
+                "Создать семпл"
+            }
         } else {
             "Создать музыку"
         };
@@ -650,28 +814,71 @@ impl Models {
         }
         self.show_results(ui, sampler);
     }
+    pub fn destination(&mut self, ui: &mut Ui) {
+        ui.separator();
+        ui.colored_label(MINT, "Вставка в Playlist");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.label("Такт");
+            ui.add(egui::DragValue::new(&mut self.bar).range(1..=1024));
+            ui.label("Доля");
+            ui.add(egui::DragValue::new(&mut self.beat).range(1..=4));
+            ui.label("Тик");
+            ui.add(egui::DragValue::new(&mut self.tick).range(0..=959));
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.gain_db)
+                    .range(-48..=0)
+                    .suffix(" дБ"),
+            );
+            crate::mixer::route_menu(ui, "result-insert", &mut self.insert);
+        });
+    }
+
+    pub fn queue_place(&mut self, name: String) {
+        self.place = Some(Place {
+            name: Some(name),
+            bar: self.bar,
+            beat: Some(self.beat),
+            tick: Some(self.tick),
+            lane: None,
+            pattern: None,
+            gain_db: Some(self.gain_db),
+            insert: Some(self.insert),
+        });
+    }
+
     fn show_results(&mut self, ui: &mut Ui, sampler: &mut Sampler) {
         if !self.results.is_empty() {
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.colored_label(MINT, "В Playlist");
-                ui.label("Такт");
-                ui.add(egui::DragValue::new(&mut self.bar).range(1..=1024));
-            });
+            self.destination(ui);
+            if let Some(model) = self.job_info["model"].as_str() {
+                ui.label(RichText::new(format!("Задание #{} · {model}", self.id)).strong());
+            }
+            if self.job_info["bars"].is_number()
+                && let Some(bpm) = self.job_info["bpm"].as_f64()
+                && (bpm - sampler.rack.bpm()).abs() > 0.00001
+            {
+                ui.colored_label(
+                    ACCENT,
+                    format!("Рендер при {bpm} BPM. Темп проекта изменился."),
+                );
+            }
         }
+        let mut queued = None;
         for take in &self.results {
             ui.colored_label(
                 MUTED,
                 format!("Дубль {}   ·   Seed {}", take.index, take.seed),
             );
-            for path in &take.output.files {
+            for (n, path) in take.output.files.iter().enumerate() {
                 let name = path.file_name().unwrap().to_string_lossy();
                 ui.horizontal(|ui| {
                     let vocal = name.ends_with("-vocals.wav");
                     let label = if vocal { "Вокал" } else { &name };
                     if ui
                         .add_sized(
-                            [ui.available_width() - 51., 28.],
+                            [ui.available_width() - 92., 28.],
                             egui::Button::new(label).truncate(),
                         )
                         .on_hover_text(format!("Загрузить в семплер · {name}"))
@@ -681,22 +888,23 @@ impl Models {
                         sampler.load(Some(path.clone()));
                     }
                     if ui
+                        .button("FX")
+                        .on_hover_text("Проверить или обработать этот дубль")
+                        .clicked()
+                    {
+                        self.lab_input = Some(path.clone());
+                    }
+                    if ui
                         .button("+")
                         .on_hover_text("Добавить на новую дорожку Playlist")
                         .clicked()
                     {
-                        self.place = Some(Place {
-                            name: Some(name.into_owned()),
-                            bar: self.bar,
-                            beat: None,
-                            tick: None,
-                            lane: None,
-                            pattern: None,
-                            gain_db: None,
-                            insert: None,
-                        });
+                        queued = Some(name.into_owned());
                     }
                 });
+                if let Some(report) = take.output.analysis.get(n) {
+                    crate::lab::present(ui, report);
+                }
             }
             if let Some(abc) = &take.output.abc {
                 ui.monospace(abc);
@@ -737,5 +945,22 @@ impl Models {
         {
             self.start(None, Some(p));
         }
+    }
+}
+
+fn language_name(code: &str) -> &str {
+    match code {
+        "auto" => "Авто",
+        "ru" => "Русский",
+        "ja" => "Японский",
+        "en" => "Английский",
+        "zh" => "Китайский",
+        "ko" => "Корейский",
+        "de" => "Немецкий",
+        "fr" => "Французский",
+        "es" => "Испанский",
+        "it" => "Итальянский",
+        "pt" => "Португальский",
+        _ => code,
     }
 }
