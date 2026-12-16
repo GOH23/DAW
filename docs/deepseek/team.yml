@@ -1,0 +1,5 @@
+# DeepSeek Harness 0.3.0-rc.3. Действует для новых корневых сессий.
+- id: agent-team
+  config:
+    defaultEnabled: true
+    maxTasks: 256

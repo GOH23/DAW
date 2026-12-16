@@ -38,6 +38,16 @@ cargo run --locked --release -- "/path/to/sample.wav"
 
 [Руководство по ACE Music, настройка четырёх CLI и восемь инструментов MCP](docs/ai.md)
 
+## Разработка с DeepSeek Harness
+
+[Руководство по Agent Teams](docs/deepseek/README.md) содержит команды для аудита, разработки и независимого ревью. В [плане обновлений](docs/deepseek/plan.md) у каждого этапа есть исполнители и критерии приёмки. Первый этап проверяет точность воспроизведения событий паттерна в памяти.
+
+После настройки DeepSeek Harness запустите аудит из корня репозитория. Агенты изучат код без изменения файлов.
+
+```sh
+dsh headless --patch ./docs/deepseek/team.yml --permission-mode read-only - < docs/deepseek/prompts/audit.md
+```
+
 ## Архитектура и код
 
 [План первого и следующих этапов](docs/architecture.md) описывает потоки, владение буферами, модель времени, формат ABC и границы интеграций.
