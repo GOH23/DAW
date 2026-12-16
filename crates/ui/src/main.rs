@@ -7,6 +7,7 @@ mod flash;
 mod model_cli;
 mod models;
 mod piano_roll;
+mod playlist;
 mod rack;
 mod sequencer;
 mod studio;
@@ -18,7 +19,7 @@ use studio_control::Profile;
 use audio_engine::{AudioEngine, Clip, decode_wav, load_wav};
 use eframe::egui::{self, Align, Button, Color32, Key, Layout, RichText, Ui, pos2, vec2};
 use project_model::ChannelId;
-use rack::{ChannelRack, may_autoload_generated};
+use rack::{ChannelRack, Mode, may_autoload_generated};
 use sequencer::{STEP_COUNT, step_at};
 use std::{
     io::Cursor,
@@ -49,13 +50,13 @@ struct Options {
     #[arg(long)]
     control: bool,
     #[command(subcommand)]
-    mode: Option<Mode>,
+    mode: Option<CliMode>,
     /// Optional WAV to load on startup.
     wav: Option<PathBuf>,
 }
 
 #[derive(clap::Subcommand)]
-enum Mode {
+enum CliMode {
     /// Download, check and run native models.
     Model {
         #[command(subcommand)]
@@ -78,13 +79,13 @@ enum Mode {
 async fn main() -> anyhow::Result<()> {
     let opts = Options::parse();
     match opts.mode {
-        Some(Mode::ModelWorker) => native_audio::worker(&studio_control::home()?)?,
-        Some(Mode::Model { command }) => {
+        Some(CliMode::ModelWorker) => native_audio::worker(&studio_control::home()?)?,
+        Some(CliMode::Model { command }) => {
             tokio::task::spawn_blocking(move || model_cli::execute(command)).await??
         }
-        Some(Mode::Mcp) => studio_control::serve().await?,
-        Some(Mode::Config { client }) => println!("{}", client.config()?),
-        Some(Mode::Ctl { command }) => println!("{}", studio_control::call(command).await?),
+        Some(CliMode::Mcp) => studio_control::serve().await?,
+        Some(CliMode::Config { client }) => println!("{}", client.config()?),
+        Some(CliMode::Ctl { command }) => println!("{}", studio_control::call(command).await?),
         None => gui(opts.wav, opts.control, opts.single).map_err(|e| anyhow::anyhow!("{e}"))?,
     }
     Ok(())
@@ -116,12 +117,13 @@ struct Prepared {
 
 /// Which editor occupies the lower panel of the studio window. The waveform,
 /// manual Play/Stop controls and the shared BPM/loop bar stay visible in both
-/// tabs; the R3 Channel Rack rows and the R4 Piano Roll swap below them.
+/// modes. Playlist can also pin the Channel Rack under the arrangement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum EditorTab {
     #[default]
     Rack,
     PianoRoll,
+    Playlist,
 }
 
 #[derive(Default)]
@@ -134,6 +136,7 @@ struct Sampler {
     rack: ChannelRack,
     /// Active lower editor tab (Channel Rack by default, Piano Roll on demand).
     editor_tab: EditorTab,
+    timeline: playlist::Timeline,
     /// Cheap shared handle to the currently loaded WAV. The add-channel button
     /// clones it into a new row (the legacy engine clip and the waveform were
     /// built from the same buffer); cleared on reconnect together with the
@@ -157,6 +160,7 @@ impl Sampler {
                 // A new stream may have a different sample rate. Rebuild the
                 // rack only once we actually have a replacement output.
                 self.rack = ChannelRack::default();
+                self.timeline = playlist::Timeline::default();
                 self.current_clip = None;
                 self.wave = None;
                 self.engine = Some(engine);
@@ -247,6 +251,9 @@ impl Sampler {
             if !kit.is_empty() {
                 if let Err(e) = self.rack.starter(kit, &mut self.engine) {
                     self.error = Some(e);
+                } else {
+                    self.editor_tab = EditorTab::Playlist;
+                    self.error = self.rack.set_mode(Mode::Song, &mut self.engine).err();
                 }
                 return;
             }
@@ -273,7 +280,7 @@ impl Sampler {
     }
 
     fn controls(&mut self, ui: &mut Ui) {
-        let dragging = self.rack.piano().drag().is_some();
+        let dragging = self.rack.piano().drag().is_some() || self.timeline.dragging();
         let ready = self.wave.is_some() && self.engine.as_ref().is_some_and(|e| !e.failed());
         let editing = ui.ctx().text_edit_focused();
         let trigger = !editing
@@ -297,12 +304,19 @@ impl Sampler {
             ui.input(|input| input.key_pressed(Key::Escape)),
         );
         let play =
-            design::transport_icon(ui, true, ready).on_hover_text("Семпл с начала   ·   Пробел");
+            design::transport_icon(ui, true, self.engine.as_ref().is_some_and(|e| !e.failed()))
+                .on_hover_text("Запустить или остановить выбранный режим · Enter");
         let halt =
             design::transport_icon(ui, false, ready).on_hover_text("Остановить всё   ·   Esc");
         let halting = halt.clicked() || stop;
-        if ready
-            && (play.clicked() || trigger || halting)
+        if !halting && (play.clicked() || (!editing && ui.input(|i| i.key_pressed(Key::Enter)))) {
+            if self.rack.is_active() {
+                self.stop_loop()
+            } else {
+                self.start_loop()
+            }
+        }
+        if (halting || (ready && trigger))
             && let Some(engine) = &mut self.engine
         {
             let result = if halting {
@@ -323,6 +337,7 @@ impl Sampler {
     fn toggle_step(&mut self, channel: ChannelId, index: usize) {
         let result = self.rack.toggle_step(channel, index, &mut self.engine);
         self.error = result.err();
+        self.timeline.pattern_focus = true;
     }
 
     fn set_bpm(&mut self, bpm: f64) {
@@ -386,6 +401,19 @@ impl Sampler {
                     || input.consume_key(egui::Modifiers::NONE, Key::Backspace));
             (undo, redo_shift_z || redo_y, delete)
         });
+        if self.editor_tab == EditorTab::Playlist
+            && !(self.timeline.pattern_focus && (undo || redo))
+        {
+            self.timeline.key_actions(
+                ui,
+                &mut self.rack,
+                &mut self.engine,
+                &mut self.error,
+                undo,
+                redo,
+            );
+            return;
+        }
         if undo {
             let result = self.rack.undo(&mut self.engine);
             self.error = result.err();
@@ -406,8 +434,19 @@ impl Sampler {
             let available = self.rack.selected_channel().is_some();
             if ui
                 .add(tab_button(
+                    "Playlist",
+                    86.,
+                    self.editor_tab == EditorTab::Playlist,
+                ))
+                .clicked()
+            {
+                self.editor_tab = EditorTab::Playlist;
+                self.timeline.pattern_focus = false;
+            }
+            if ui
+                .add(tab_button(
                     "Channel Rack",
-                    117.,
+                    109.,
                     self.editor_tab == EditorTab::Rack,
                 ))
                 .clicked()
@@ -417,11 +456,33 @@ impl Sampler {
             if ui
                 .add_enabled(
                     available,
-                    tab_button("Piano Roll", 101., self.editor_tab == EditorTab::PianoRoll),
+                    tab_button("Piano Roll", 90., self.editor_tab == EditorTab::PianoRoll),
                 )
                 .clicked()
             {
                 self.editor_tab = EditorTab::PianoRoll;
+            }
+            ui.separator();
+            let mut id = self.rack.pattern_id();
+            egui::ComboBox::from_id_salt("active-pattern")
+                .width(112.)
+                .selected_text(self.rack.pattern().map_or("", |p| p.name.as_str()))
+                .show_ui(ui, |ui| {
+                    for (&pat, data) in self.rack.patterns() {
+                        ui.selectable_value(&mut id, pat, &data.name);
+                    }
+                });
+            if id != self.rack.pattern_id() {
+                self.error = self.rack.switch_pattern(id, &mut self.engine).err();
+                self.timeline.use_wav = false;
+            }
+            if ui
+                .button("+")
+                .on_hover_text("Новый пустой паттерн")
+                .clicked()
+            {
+                self.error = self.rack.new_pattern(&mut self.engine).err();
+                self.timeline.use_wav = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -439,14 +500,13 @@ impl Sampler {
                 {
                     self.add_current_channel();
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "Паттерн 1   /   1/16   ·   {} из 8",
-                        self.rack.len()
-                    ))
-                    .size(12.)
-                    .color(MUTED),
-                );
+                if ui.available_width() > 111. {
+                    ui.label(
+                        RichText::new(format!("1/16    ·    {} из 8", self.rack.len()))
+                            .size(12.)
+                            .color(MUTED),
+                    );
+                }
             });
         });
     }
@@ -470,10 +530,20 @@ impl Sampler {
             80
         };
         ui.ctx().request_repaint_after(Duration::from_millis(wait));
-        if self.rack.is_empty() {
+        if self.rack.is_empty() && self.editor_tab == EditorTab::PianoRoll {
             self.editor_tab = EditorTab::Rack
         }
-        let current = loop_position.map(|pos| step_at(pos, self.rack.bpm(), sample_rate));
+        let song_tick = loop_position
+            .filter(|_| self.rack.mode() == Mode::Song)
+            .map(|pos| {
+                pos as f64 * self.rack.bpm() * project_model::PPQ as f64
+                    / (60. * sample_rate as f64)
+            });
+        let current = if let Some(tick) = song_tick {
+            self.timeline.active_step(&self.rack, tick as u64)
+        } else {
+            loop_position.map(|pos| step_at(pos, self.rack.bpm(), sample_rate))
+        };
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(14))
             .show(ui, |ui| {
@@ -489,10 +559,27 @@ impl Sampler {
                 } else {
                     90.
                 };
-                waveform::draw(ui, self.wave.as_ref(), position, h, &name);
+                let wave = waveform::draw(ui, self.wave.as_ref(), position, h, &name);
+                if self.editor_tab == EditorTab::Playlist
+                    && wave.drag_started()
+                    && self.loading.is_none()
+                    && let Some(clip) = &self.current_clip
+                {
+                    wave.dnd_set_drag_payload(playlist::WavDrop(name, clip.clone()));
+                }
+                if wave.clicked()
+                    && self.loading.is_none()
+                    && let Some(engine) = self.engine.as_mut().filter(|e| !e.failed())
+                {
+                    self.error = engine.trigger().err().map(|e| e.to_string());
+                }
                 self.editor_bar(ui);
                 let dual = rack_tab && !self.rack.is_empty() && ui.available_height() >= 387.;
-                self.handle_shortcuts(ui, dual || !rack_tab);
+                self.handle_shortcuts(ui, dual || self.editor_tab == EditorTab::PianoRoll);
+                if self.editor_tab == EditorTab::Playlist {
+                    self.show_playlist(ui, song_tick, current, sample_rate);
+                    return;
+                }
                 if rack_tab {
                     let max_h = if dual {
                         (ui.available_height() - 219.).min(276.)

@@ -5,6 +5,7 @@
 pub mod plan;
 pub mod rack;
 mod render;
+mod song;
 pub mod transport;
 mod wav;
 
@@ -123,6 +124,12 @@ impl AudioEngine {
     /// already sounding: voices from an earlier plan finish naturally or are
     /// stolen by the bounded pool.
     pub fn start_loop(&mut self, plan: plan::Plan) -> Result<()> {
+        if let Some(song) = &plan.song {
+            ensure!(
+                song.rate == self.sample_rate(),
+                "План Song рассчитан для другого аудиовыхода"
+            );
+        }
         self.control.send(Command::StartLoop(plan))
     }
 

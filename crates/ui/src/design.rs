@@ -138,21 +138,20 @@ pub fn bar(ui: &mut Ui, s: &mut Sampler, left: &mut bool, right: &mut bool) {
             ui.label(RichText::new("4/4").monospace().color(MUTED));
         }
         let ok = device.is_some();
-        let pressed = ui
-            .add_enabled(
-                ok && !s.rack.is_empty(),
-                panel_button(
-                    if active {
-                        "Стоп цикла"
-                    } else {
-                        "Играть цикл"
-                    },
-                    114.,
-                    active,
-                ),
-            )
-            .on_hover_text("Воспроизведение паттерна по кругу")
-            .clicked();
+        let mut mode = s.rack.mode();
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.selectable_value(&mut mode, Mode::Pattern, "Pattern")
+            .on_hover_text("Повторять выбранный паттерн");
+        ui.selectable_value(&mut mode, Mode::Song, "Song")
+            .on_hover_text("Повторять весь Playlist");
+        ui.spacing_mut().item_spacing.x = 8.;
+        if ui.max_rect().width() > 1140. {
+            ui.label(
+                RichText::new(if active { "ИГРАЕТ" } else { "СТОП" })
+                    .size(11.)
+                    .color(if active { MINT } else { MUTED }),
+            );
+        }
         let room = ui.available_width() - 261.;
         if room > 132. {
             ui.separator();
@@ -161,12 +160,8 @@ pub fn bar(ui: &mut Ui, s: &mut Sampler, left: &mut bool, right: &mut bool) {
         if change {
             s.set_bpm(tempo);
         }
-        if pressed {
-            if active {
-                s.stop_loop()
-            } else {
-                s.start_loop()
-            }
+        if mode != s.rack.mode() {
+            s.error = s.rack.set_mode(mode, &mut s.engine).err();
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.add(tab_button("Студия ИИ", 102., *right)).clicked() {

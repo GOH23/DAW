@@ -49,6 +49,24 @@ pub struct NativeRender {
     pub clip: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, clap::ValueEnum, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Playback {
+    Pattern,
+    Song,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Transport {
+    /// Loop the selected pattern or the entire playlist.
+    #[arg(value_enum)]
+    pub mode: Playback,
+    /// Optional one-based starting bar for song playback.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+    pub bar: Option<u32>,
+}
+
 #[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -56,6 +74,8 @@ pub enum Command {
     Status,
     /// Play the current clip from the beginning.
     Play,
+    /// Start Pattern or Song playback in the open studio.
+    Transport(Transport),
     /// Stop playback.
     Stop,
     /// List WAV clips in the studio library.

@@ -1,5 +1,6 @@
 use super::{Clip, MAX_VOICES, Rack, Status};
 use crate::plan::Plan;
+use crate::song::MAX_STREAMS;
 use crate::transport::Cursor;
 use anyhow::{Result, anyhow};
 use cpal::{FromSample, Sample};
@@ -64,6 +65,28 @@ struct LoopPlayback {
     cursor: Cursor,
     /// Next output frame inside the bar, always in `0..plan.frames()`.
     bar_pos: u64,
+    streams: [usize; MAX_STREAMS],
+    fade_in: usize,
+}
+
+impl LoopPlayback {
+    fn song_frame(&mut self) -> Frame {
+        let Some(song) = self.plan.song.as_ref() else {
+            return [0.; 2];
+        };
+        let mut frame = song.sample(self.bar_pos, &mut self.streams);
+        if self.fade_in < FADE {
+            let gain = self.fade_in as f32 / FADE as f32;
+            frame = frame.map(|v| v * gain);
+            self.fade_in += 1;
+        }
+        self.bar_pos += 1;
+        if self.bar_pos == self.plan.frames() {
+            self.bar_pos = 0;
+            self.streams.fill(0);
+        }
+        frame
+    }
 }
 
 /// One bounded Channel Rack voice.
@@ -108,6 +131,8 @@ pub(super) struct Renderer {
     cursor: Option<usize>,
     tail: [Frame; FADE],
     tail_pos: usize,
+    song_tail: [Frame; FADE],
+    song_tail_pos: usize,
     /// Active Channel Rack snapshot. Empty selects the R2 legacy loop path.
     rack: Rack,
     /// Fixed bounded voice pool. A `None` slot is free; releasing voices keep
@@ -146,6 +171,8 @@ pub(super) fn pair(status: Arc<Status>) -> (Control, Renderer) {
             cursor: None,
             tail: [[0.0; 2]; FADE],
             tail_pos: FADE,
+            song_tail: [[0.; 2]; FADE],
+            song_tail_pos: FADE,
             rack: Rack::new(),
             voices: [None; MAX_VOICES],
             next_order: 0,
@@ -191,7 +218,15 @@ impl Renderer {
     // dropping it in the callback. The next loop iteration/block flushes
     // `pending_plan` into the retired plan queue.
     fn retire_loop(&mut self) {
-        if let Some(playback) = self.looping.take() {
+        if let Some(mut playback) = self.looping.take() {
+            // Keep only a fixed-size fade before releasing a Song snapshot.
+            if playback.plan.song.is_some() {
+                for (i, dst) in self.song_tail.iter_mut().enumerate() {
+                    let gain = (FADE - i) as f32 / FADE as f32;
+                    *dst = playback.song_frame().map(|x| x * gain);
+                }
+                self.song_tail_pos = 0;
+            }
             // `pending_plan` is empty whenever a command body runs: every
             // iteration flushes it before popping a command and breaks if the
             // return queue is full.
@@ -383,15 +418,39 @@ impl Renderer {
                         // Plan replacement leaves sounding rack voices alone:
                         // they finish naturally, are stolen, or are released
                         // by a later Stop/StopLoop.
-                        let previous = self.looping.take();
-                        debug_assert!(self.pending_plan.is_none());
-                        if let Some(previous) = previous {
-                            self.pending_plan = Some(previous.plan);
+                        // Preserve the musical position during live Song edits,
+                        // even when tempo or loop length changes.
+                        let resume = plan.song.as_ref().and_then(|s| s.cue).or_else(|| {
+                            self.looping.as_ref().and_then(|old| {
+                                let old_song = old.plan.song.as_ref()?;
+                                let new_song = plan.song.as_ref()?;
+                                let frame = (old.bar_pos as f64 * old_song.bpm / new_song.bpm)
+                                    .round() as u64;
+                                Some(frame % plan.frames())
+                            })
+                        });
+                        if plan.song.is_some() {
+                            self.release_rack_voices();
                         }
+                        self.retire_loop();
+                        let bar_pos = resume.unwrap_or(0);
+                        let streams = plan
+                            .song
+                            .as_ref()
+                            .map_or([0; MAX_STREAMS], |song| song.seek(bar_pos));
                         self.looping = Some(LoopPlayback {
                             plan,
                             cursor: Cursor::default(),
-                            bar_pos: 0,
+                            bar_pos,
+                            streams,
+                            // At frame zero the first region already has its
+                            // natural attack. Only crossfade a replacement or
+                            // a jump into the middle of an existing region.
+                            fade_in: if bar_pos > 0 || self.song_tail_pos < FADE {
+                                0
+                            } else {
+                                FADE
+                            },
                         });
                     }
                 }
@@ -439,10 +498,19 @@ impl Renderer {
         frame
     }
 
-    fn next_frame(&mut self) -> Frame {
+    fn mix_frame(&mut self, song: Frame) -> Frame {
         let mut frame = self.next_legacy_frame();
         self.add_rack_voices(&mut frame);
-        frame.map(|v| v.clamp(-1.0, 1.0))
+        if let Some(tail) = self.song_tail.get(self.song_tail_pos) {
+            frame[0] += tail[0];
+            frame[1] += tail[1];
+            self.song_tail_pos += 1;
+        }
+        std::array::from_fn(|i| (frame[i] + song[i]).clamp(-1., 1.))
+    }
+
+    fn next_frame(&mut self) -> Frame {
+        self.mix_frame([0.; 2])
     }
 
     // Write frames `first..last` (inclusive first, exclusive last) of this
@@ -459,16 +527,20 @@ impl Renderer {
             .skip(first)
             .take(last.saturating_sub(first))
         {
-            let [l, r] = self.next_frame();
-            self.peaks[0] = self.peaks[0].max(l.abs());
-            self.peaks[1] = self.peaks[1].max(r.abs());
-            if frame.len() == 1 {
-                frame[0] = T::from_sample((l + r) * 0.5);
-            } else {
-                frame[0] = T::from_sample(l);
-                frame[1] = T::from_sample(r);
-                frame[2..].fill(T::EQUILIBRIUM);
-            }
+            let mixed = self.next_frame();
+            self.write_frame(frame, mixed);
+        }
+    }
+
+    fn write_frame<T: Sample + FromSample<f32>>(&mut self, frame: &mut [T], [l, r]: Frame) {
+        self.peaks[0] = self.peaks[0].max(l.abs());
+        self.peaks[1] = self.peaks[1].max(r.abs());
+        if frame.len() == 1 {
+            frame[0] = T::from_sample((l + r) * 0.5);
+        } else {
+            frame[0] = T::from_sample(l);
+            frame[1] = T::from_sample(r);
+            frame[2..].fill(T::EQUILIBRIUM);
         }
     }
 
@@ -500,6 +572,13 @@ impl Renderer {
         channels: usize,
         total_frames: usize,
     ) {
+        if playback.plan.song.is_some() {
+            for frame in output.chunks_mut(channels) {
+                let mixed = self.mix_frame(playback.song_frame());
+                self.write_frame(frame, mixed);
+            }
+            return;
+        }
         let bar_len = playback.plan.frames();
         if bar_len == 0 {
             self.render_voice(output, channels, total_frames);
@@ -626,3 +705,6 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod song_tests;

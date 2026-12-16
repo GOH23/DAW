@@ -1,4 +1,4 @@
-use super::{Command, NativeRender, call};
+use super::{Command, NativeRender, Transport, call};
 use ai_bridge::flash::Request;
 use rmcp::{
     ServerHandler, ServiceExt,
@@ -38,6 +38,13 @@ impl Studio {
     #[tool(description = "Play the loaded WAV from the start on the user's speakers.")]
     async fn daw_play(&self) -> CallToolResult {
         execute(Command::Play).await
+    }
+
+    #[tool(
+        description = "Start audible loop playback of the selected pattern or playlist on the user's speakers. Song can start at a one-based bar. Check daw_status.playlist. Stop via daw_stop."
+    )]
+    async fn daw_transport(&self, Parameters(request): Parameters<Transport>) -> CallToolResult {
+        execute(Command::Transport(request)).await
     }
 
     #[tool(description = "Stop playback without cancelling generation.")]

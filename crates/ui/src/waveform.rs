@@ -25,14 +25,21 @@ impl Waveform {
     }
 }
 
-pub fn draw(ui: &mut Ui, wave: Option<&Waveform>, position: usize, height: f32, name: &str) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+pub fn draw(
+    ui: &mut Ui,
+    wave: Option<&Waveform>,
+    position: usize,
+    height: f32,
+    name: &str,
+) -> eframe::egui::Response {
+    let (r, hit) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
     let p = ui.painter();
     p.rect_filled(r, 7, PANEL);
     let muted = FontId::monospace(11.);
     let title = p.with_clip_rect(eframe::egui::Rect::from_min_max(
         r.min,
-        r.right_bottom() - vec2(180., 0.),
+        r.right_bottom() - vec2(255., 0.),
     ));
     title.text(
         r.left_top() + vec2(14., 17.),
@@ -41,11 +48,11 @@ pub fn draw(ui: &mut Ui, wave: Option<&Waveform>, position: usize, height: f32, 
         FontId::proportional(16.),
         super::INK,
     );
-    let Some(w) = wave else { return };
+    let Some(w) = wave else { return hit };
     p.text(
         r.right_top() + vec2(-14., 17.),
         Align2::RIGHT_CENTER,
-        format!("WAV    /    {:.3} s", w.duration),
+        format!("Пробел   ·   Семпл     /     {:.3} s", w.duration),
         muted.clone(),
         MUTED,
     );
@@ -107,4 +114,6 @@ pub fn draw(ui: &mut Ui, wave: Option<&Waveform>, position: usize, height: f32, 
         [pos2(cursor, plot.top() - 12.), pos2(cursor, plot.bottom())],
         (1.5, super::ACCENT),
     );
+    hit.on_hover_cursor(eframe::egui::CursorIcon::PointingHand)
+        .on_hover_text("Клик или пробел для прослушивания · Тяните WAV в Playlist")
 }

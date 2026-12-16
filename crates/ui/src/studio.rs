@@ -101,6 +101,15 @@ impl Studio {
                         "bpm": s.rack.bpm(),
                     },
                     "flash":self.flash.status(),
+                    "playlist": {
+                        "mode": if s.rack.mode()==super::Mode::Song {"song"}else{"pattern"},
+                        "pattern": s.rack.pattern_id().0,
+                        "patterns": s.rack.patterns().len(),
+                        "length_ticks": s.rack.playlist().length(),
+                        "lanes": s.rack.playlist().lanes.iter().map(|lane|json!({
+                            "name":lane.name,"muted":lane.muted,"clips":lane.clips.len()
+                        })).collect::<Vec<_>>(),
+                    },
                     "native":self.models.status(),
                 }));
             }
@@ -118,14 +127,26 @@ impl Studio {
                 );
                 s.load(Some(path));
             }
+            Command::Transport(req) => {
+                let mode = match req.mode {
+                    studio_control::Playback::Pattern => super::Mode::Pattern,
+                    studio_control::Playback::Song => super::Mode::Song,
+                };
+                let bar = req.bar.unwrap_or(1);
+                ensure!(bar > 0, "Номер такта начинается с 1");
+                let tick = u64::from(bar - 1) * super::sequencer::BAR_TICKS;
+                s.rack
+                    .play_from(mode, tick, &mut s.engine)
+                    .map_err(anyhow::Error::msg)?;
+            }
             Command::Play | Command::Stop => {
-                ensure!(s.wave.is_some(), "Семпл не загружен");
                 let out = s
                     .engine
                     .as_mut()
                     .filter(|e| !e.failed())
                     .context("Нет аудиовыхода")?;
                 if matches!(command, Command::Play) {
+                    ensure!(s.wave.is_some(), "Семпл не загружен");
                     ensure!(s.loading.is_none(), "Идёт загрузка WAV");
                     out.trigger()?;
                 } else {
@@ -365,7 +386,7 @@ impl Studio {
             } else {
                 ui.label(
                     RichText::new(
-                        "Пробел   Семпл      Esc   Стоп      Ctrl+Z   Отмена      Ctrl+Y   Повтор",
+                        "Enter   Цикл      Пробел   Семпл      Esc   Стоп      Ctrl+Z   Отмена      Ctrl+Y   Повтор",
                     )
                     .color(MUTED)
                     .size(12.),

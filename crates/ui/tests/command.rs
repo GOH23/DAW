@@ -37,7 +37,8 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
+    assert!(tools.iter().any(|t| t["name"] == "daw_transport"));
     assert!(tools.iter().any(|t| t["name"] == "daw_native_render"
         && t["inputSchema"]["properties"]["model"]["type"] == "string"));
     assert!(tools.iter().any(|t| t["name"] == "daw_native_cancel"));

@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 pub mod edit;
+mod playlist;
 pub use edit::{EditError, PatternEdit, PatternHistory};
+pub use playlist::{MASTER, Slot};
 
 pub type Tick = u64;
 pub const PPQ: Tick = 960;
@@ -60,6 +62,7 @@ pub struct Channel {
     pub insert: Option<InsertId>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipSource {
     Pattern {
         id: PatternId,
@@ -72,19 +75,21 @@ pub enum ClipSource {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub start: Tick,
     pub length: Tick,
     pub source: ClipSource,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lane {
     pub name: String,
     pub muted: bool,
     pub clips: Vec<Placement>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Playlist {
     pub lanes: Vec<Lane>,
 }

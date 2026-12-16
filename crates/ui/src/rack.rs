@@ -1,8 +1,7 @@
-//! FL-style Channel Rack state for the studio window (R3 + R4 Piano Roll).
+//! Channel Rack, per-pattern editing and Playlist transport.
 //!
 //! The rack owns the project channels that map to WAV sampler rows and the
-//! single one-bar [`Pattern`] in `Project.patterns` that is the source of truth
-//! for everything musical. Each row keeps a 16-step cache derived from the
+//! selected one-bar [`Pattern`] in `Project.patterns`. Each row keeps a 16-step cache derived from the
 //! notes of its channel; a step is on iff that channel has a note STARTING in
 //! the step's `[i * STEP_TICKS, (i + 1) * STEP_TICKS)` interval. Step toggles,
 //! Piano Roll add/remove/move/resize/velocity edits and ABC import all edit
@@ -32,6 +31,9 @@
 //! running. While stopped, edits stay local until [`ChannelRack::start`]
 //! compiles the updated Pattern.
 
+mod arrangement;
+pub use arrangement::Mode;
+
 use crate::piano_roll::{self, DragMode, DragState, GridPos, PianoRollState};
 use crate::sequencer::{
     BAR_TICKS, BPM_DEFAULT, BPM_MAX, BPM_MIN, DEFAULT_STEPS, STEP_COUNT, STEP_TICKS,
@@ -50,7 +52,7 @@ use project_model::{
 /// insert button reaches `RouteError::NoFreeInsert` in the real product UI.
 pub const SEEDED_INSERTS: usize = 4;
 
-/// Name of the single one-bar Pattern created with the rack. Steps, the Piano
+/// Name of the initial one-bar Pattern created with the rack. Steps, the Piano
 /// Roll and ABC import all edit this Pattern object in place.
 pub const PATTERN_NAME: &str = "Паттерн 1";
 
@@ -167,7 +169,7 @@ impl RackRow {
 }
 
 /// Studio-side Channel Rack: the project channels, their derived 16-step rows,
-/// the single one-bar Pattern, the undo/redo history, the Piano Roll editor
+/// the selected one-bar Pattern, its undo/redo history, the Piano Roll editor
 /// state, the global loop tempo (kept in `Project::bpm`) and the local running
 /// flag.
 ///
@@ -177,6 +179,7 @@ impl RackRow {
 /// audio device or reconnect).
 pub struct ChannelRack {
     project: Project,
+    arrangement: arrangement::Arrangement,
     rows: Vec<RackRow>,
     active: bool,
     /// Monotonic serial used for the unique sampler `AssetId` and the row's
@@ -184,8 +187,7 @@ pub struct ChannelRack {
     /// refused add leaves no gap and ids stay unique among live rows.
     next_serial: u64,
     /// The active one-bar Pattern in `project.patterns`: the single source of
-    /// truth for step caches, Piano Roll notes, ABC import and every compiled
-    /// loop plan.
+    /// truth for step caches, Piano Roll notes and ABC import.
     pattern_id: PatternId,
     /// Undo/redo history of atomic edits to the active Pattern.
     history: PatternHistory,
@@ -206,8 +208,12 @@ impl Default for ChannelRack {
         // and no history are seeded here; the first/default channel adds its
         // 1/5/9/13 notes through ToggleStep and clears history afterwards.
         let pattern_id = project.add_pattern(PATTERN_NAME, BAR_TICKS);
+        for lane in ["Основа", "Ритм", "Мелодия", "Аудио"] {
+            project.playlist.add_lane(lane);
+        }
         Self {
             project,
+            arrangement: arrangement::Arrangement::default(),
             rows: Vec::new(),
             active: false,
             next_serial: 1,
@@ -339,6 +345,7 @@ impl ChannelRack {
         }
         candidate.apply_abc("L:1/16\nK:C\nC2 z E G2 E2 D2 z C E2 D2 |", &mut offline)?;
         candidate.history.clear();
+        candidate.seed_song()?;
         candidate.piano.clear_note_state();
         transport.set_rack(candidate.prospective_rack(None))?;
         *self = candidate;
@@ -420,6 +427,7 @@ impl ChannelRack {
                     }
                 }
                 self.history.clear();
+                self.arrangement.other_histories.clear();
                 self.resync_steps();
                 self.piano.clear_note_state();
                 if self.selected.is_none() {
@@ -465,6 +473,7 @@ impl ChannelRack {
         self.rows.remove(index);
         let _ = self.project.remove_channel(channel);
         self.history.clear();
+        self.arrangement.other_histories.clear();
         self.piano.clear_note_state();
         if self.selected == Some(channel) {
             self.selected = self.rows.first().map(|row| row.channel);
@@ -560,13 +569,12 @@ impl ChannelRack {
         }
     }
 
-    /// Compile the current one-bar Pattern (the project's source of truth) and
-    /// start the loop from frame 0.
+    /// Compile the selected Pattern or the full Song and loop from the start.
     ///
-    /// Requires at least one rack channel and a usable output device; on any
+    /// Pattern requires a rack channel. A WAV-only Song needs no rack. On any
     /// error the rack stays stopped and no plan is sent.
     pub fn start(&mut self, transport: &mut dyn RackTransport) -> Result<(), String> {
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && self.mode() == Mode::Pattern {
             return Err("Добавьте хотя бы один канал в стойку".into());
         }
         let Some(sample_rate) = transport.sample_rate() else {
@@ -608,6 +616,15 @@ impl ChannelRack {
     /// goes through this, so arbitrary Piano Roll notes and imported ABC are
     /// audible on the next loop replacement.
     fn current_plan(&self, sample_rate: u32) -> Result<Plan, String> {
+        if self.mode() == Mode::Song {
+            return Plan::compile_song(
+                &self.project,
+                &self.prospective_rack(None),
+                &self.arrangement.assets,
+                sample_rate,
+            )
+            .map_err(|e| format!("Playlist · {e:#}"));
+        }
         let pattern = self
             .project
             .patterns
@@ -1253,6 +1270,99 @@ mod tests {
             self.stops += 1;
             Ok(())
         }
+    }
+
+    #[test]
+    fn song_rejected_edits_and_undo_preserve_snapshot_and_histories() {
+        use project_model::{ClipSource, Placement, Slot};
+        let (mut rack, mut tx, channel) = single_channel_rack();
+        let original = rack.pattern_id();
+        rack.toggle_step(channel, 0, &mut tx).unwrap();
+        rack.history.clear();
+        let baseline = rack.pattern().unwrap().clone();
+        let s = Slot { lane: 0, index: 0 };
+        rack.place(
+            None,
+            0,
+            Placement {
+                start: 0,
+                length: BAR_TICKS,
+                source: ClipSource::Pattern {
+                    id: original,
+                    offset: 0,
+                },
+            },
+            &mut tx,
+        )
+        .unwrap();
+        rack.set_mode(Mode::Song, &mut tx).unwrap();
+        rack.start(&mut tx).unwrap();
+        let song = rack.playlist().clone();
+        tx.fail_start = true;
+        assert!(rack.mute_lane(0, &mut tx).is_err());
+        assert!(rack.make_unique(s, &mut tx).is_err());
+        assert!(rack.set_mode(Mode::Pattern, &mut tx).is_err());
+        assert_eq!(rack.mode(), Mode::Song);
+        assert_eq!(&song, rack.playlist());
+        assert_eq!(rack.patterns().len(), 1);
+        assert!(!rack.history_available(true));
+        tx.fail_start = false;
+        rack.make_unique(s, &mut tx).unwrap();
+        let unique = rack.pattern_id();
+        assert_ne!(original, unique);
+        let before = rack.pattern().unwrap().clone();
+        rack.toggle_step(channel, 1, &mut tx).unwrap();
+        assert_ne!(rack.pattern().unwrap(), &before);
+        rack.switch_pattern(original, &mut tx).unwrap();
+        assert!(!rack.can_undo());
+        assert_eq!(rack.pattern().unwrap(), &baseline);
+        assert_eq!(baseline.notes, before.notes);
+        rack.switch_pattern(unique, &mut tx).unwrap();
+        assert!(rack.undo(&mut tx).unwrap());
+        assert_eq!(rack.pattern().unwrap(), &before);
+        let independent = rack.playlist().clone();
+        tx.fail_start = true;
+        assert!(rack.playlist_history(false, &mut tx).is_err());
+        assert_eq!(rack.playlist(), &independent);
+        tx.fail_start = false;
+        rack.playlist_history(false, &mut tx).unwrap();
+        assert_eq!(rack.playlist(), &song);
+        rack.playlist_history(true, &mut tx).unwrap();
+        assert_eq!(rack.playlist(), &independent);
+        tx.fail_stop = true;
+        assert!(rack.delete_clip(s, &mut tx).is_err());
+        assert_eq!(rack.playlist(), &independent);
+        assert!(rack.is_active());
+        tx.fail_stop = false;
+        rack.delete_clip(s, &mut tx).unwrap();
+        assert!(!rack.is_active());
+    }
+
+    #[test]
+    fn wav_survives_sampler_changes_and_song_works_without_rack() {
+        use project_model::{ClipSource, MASTER, Placement};
+        let mut rack = ChannelRack::default();
+        let mut tx = FakeTransport::new(48000);
+        let clip = crate::factory::kit(48000).unwrap().remove(0);
+        let asset = rack.keep_audio("original".into(), clip);
+        let p = Placement {
+            start: BAR_TICKS,
+            length: BAR_TICKS,
+            source: ClipSource::Audio {
+                asset,
+                offset_frames: 100,
+                insert: MASTER,
+            },
+        };
+        rack.place(None, 2, p, &mut tx).unwrap();
+        rack.set_mode(Mode::Song, &mut tx).unwrap();
+        rack.start(&mut tx).unwrap();
+        assert_eq!(tx.starts[0].frames(), 192000);
+        rack.stop(&mut tx).unwrap();
+        rack.playlist_history(false, &mut tx).unwrap();
+        assert!(rack.asset(asset).is_some());
+        rack.playlist_history(true, &mut tx).unwrap();
+        rack.start(&mut tx).unwrap();
     }
 
     #[test]

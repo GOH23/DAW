@@ -57,8 +57,9 @@ impl Clone for ScheduledEvent {
 /// keep the deterministic order produced by [`midi_utils::midi_events`].
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
-    events: Vec<ScheduledEvent>,
-    frames: u64,
+    pub(crate) events: Vec<ScheduledEvent>,
+    pub(crate) frames: u64,
+    pub(crate) song: Option<crate::song::Song>,
 }
 
 impl Plan {
@@ -140,10 +141,15 @@ impl Plan {
         // NoteOff, placing note-offs first at a shared frame.
         events.sort_by_key(|scheduled| (scheduled.frame, is_note_on(&scheduled.event)));
 
-        Ok(Self { events, frames })
+        Ok(Self {
+            events,
+            frames,
+            song: None,
+        })
     }
 
-    /// Full schedule in playback order, with absolute frames.
+    /// MIDI schedule in playback order, with absolute frames. Song plans
+    /// instead use precompiled PCM regions and have an empty MIDI slice.
     ///
     /// The slice is immutable and owned by the plan; this call never allocates.
     pub fn events(&self) -> &[ScheduledEvent] {
@@ -172,7 +178,7 @@ fn is_note_on(event: &MidiEvent) -> bool {
 /// The cast to `u64` happens only after both the non-finite check and the
 /// explicit `[0, 2^64)` range check, so saturating float-to-int casts never
 /// decide whether an input is valid.
-fn frames_for_tick(tick: Tick, bpm: f64, sample_rate: u32) -> Result<u64> {
+pub(crate) fn frames_for_tick(tick: Tick, bpm: f64, sample_rate: u32) -> Result<u64> {
     let raw = tick as f64 * 60.0 * f64::from(sample_rate) / (bpm * PPQ as f64);
     ensure!(
         raw.is_finite(),
