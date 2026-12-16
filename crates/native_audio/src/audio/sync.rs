@@ -272,7 +272,7 @@ fn matched(a: &Audio, from: isize, want: isize, width: usize) -> isize {
     }
     want + best.0
 }
-fn warp(a: &Audio, points: &[Pair]) -> Vec<f32> {
+pub(super) fn warp(a: &Audio, points: &[Pair]) -> Vec<f32> {
     let n = a.pcm.len() / a.channels;
     let rate = a.rate as usize;
     let mut shifts = Vec::new();

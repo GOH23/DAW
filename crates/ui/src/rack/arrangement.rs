@@ -280,6 +280,38 @@ impl ChannelRack {
         Ok(())
     }
 
+    /// All precomputed audio is published with one plan swap and one undo.
+    /// No slot changes position, order, trim, gain or mixer routing.
+    pub fn replace_group(
+        &mut self,
+        updates: Vec<(Slot, String, Waveform, Clip)>,
+        transport: &mut dyn RackTransport,
+    ) -> Result<(), String> {
+        let selection = self.selection();
+        let updates = updates
+            .into_iter()
+            .map(|(slot, name, wave, clip)| (slot, self.keep_audio(name, wave, clip)))
+            .collect::<Vec<_>>();
+        let result = self.edit_playlist(transport, |list| {
+            for (slot, id) in updates {
+                let p = list
+                    .lanes
+                    .get_mut(slot.lane)
+                    .and_then(|l| l.clips.get_mut(slot.index))
+                    .ok_or("Клип не найден")?;
+                let ClipSource::Audio { asset, .. } = &mut p.source else {
+                    return Err("Нужен клип WAV");
+                };
+                *asset = id;
+            }
+            Ok(selection)
+        });
+        if result.is_err() {
+            self.collect_audio();
+        }
+        result
+    }
+
     pub fn history_available(&self, redo: bool) -> bool {
         if redo {
             !self.arrangement.future.is_empty()

@@ -37,7 +37,7 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 25);
     for name in [
         "daw_notes",
         "daw_create",
@@ -45,6 +45,8 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
         "daw_enqueue",
         "daw_dequeue",
         "daw_sync",
+        "daw_follow",
+        "daw_apply_follow",
         "daw_audio",
         "daw_place",
         "daw_arrangement",

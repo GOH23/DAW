@@ -7,6 +7,7 @@ mod design;
 mod export;
 mod factory;
 mod flash;
+mod follow;
 mod lab;
 mod mixer;
 mod model_cli;
@@ -73,6 +74,8 @@ enum CliMode {
         #[arg(long, default_value_t = 120.)]
         bpm: f64,
     },
+    /// Analyze a .daw project. With --output write an aligned copy, leaving vocals fixed.
+    Follow(follow::Offline),
     /// Render a portable project without a sound device.
     Export(export::Bounce),
     /// Download, check and run native models.
@@ -97,6 +100,7 @@ enum CliMode {
 async fn main() -> anyhow::Result<()> {
     let opts = Options::parse();
     match opts.mode {
+        Some(CliMode::Follow(req)) => req.run()?,
         Some(CliMode::Sync { request, bpm }) => vocal::offline(request, bpm)?,
         Some(CliMode::Export(req)) => req.execute()?,
         Some(CliMode::ModelWorker) => native_audio::worker(&studio_control::home()?)?,

@@ -24,6 +24,8 @@ pub struct Studio {
     models: Models,
     lab: crate::lab::Lab,
     vocal: crate::vocal::Editor,
+    follow: crate::follow::Editor,
+    follow_tab: bool,
     left: bool,
     right: bool,
     search: String,
@@ -62,6 +64,8 @@ impl Studio {
             models: Models::default(),
             lab: Default::default(),
             vocal: Default::default(),
+            follow: Default::default(),
+            follow_tab: false,
             left: true,
             right: true,
             search: String::new(),
@@ -144,6 +148,12 @@ impl Studio {
                     .map_err(anyhow::Error::msg)?;
                 return Ok(json!({"accepted":true, "bpm":s.rack.bpm()}));
             }
+            Command::Follow(req) => {
+                let ticket = self.follow.start(s, req)?;
+                self.follow_tab = true;
+                return Ok(ticket);
+            }
+            Command::ApplyFollow(req) => return self.follow.apply(s, req.id),
             Command::Sync(req) => return self.vocal.remote(req, &self.library, s.rack.bpm()),
             Command::Audio(req) => {
                 let path = placement::library_path(&self.library, &req.clip)?;
@@ -221,6 +231,7 @@ impl Studio {
                     "native":self.models.status(),
                     "audio_lab":self.lab.status(),
                     "vocal_sync":self.vocal.status,
+                    "follow":self.follow.status,
                     "placement":self.inserts.status,
                 }));
             }
@@ -325,6 +336,14 @@ impl Studio {
                 status["message"].as_str().unwrap_or("Готово"),
                 status["output"].as_str().unwrap_or(""),
                 status["state"] == "failed",
+            );
+        }
+        if let Some(result) = self.follow.poll(&self.sampler) {
+            self.activity.record(
+                "Playlist",
+                "Бит за вокалом",
+                result.as_ref().unwrap_or_else(|e| e),
+                result.is_err(),
             );
         }
         if let Some(result) = self.vocal.poll() {
@@ -523,6 +542,14 @@ impl Studio {
                     0 => self.models.show(ui, &mut self.sampler),
                     1 => self.flash_panel(ui),
                     4 => {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.follow_tab, false, "Вокал под бит");
+                            ui.selectable_value(&mut self.follow_tab, true, "Бит за вокалом");
+                        });
+                        if self.follow_tab {
+                            self.follow.show(ui, &mut self.sampler);
+                            return;
+                        }
                         if let Some(file) = self.vocal.show(ui, &mut self.sampler, &self.library) {
                             self.models.queue_place(file);
                         }

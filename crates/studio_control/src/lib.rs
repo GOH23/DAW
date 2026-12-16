@@ -315,6 +315,10 @@ pub enum Command {
     Enqueue(Create),
     /// Cancel one waiting or running queue entry.
     Dequeue(Ticket),
+    /// Preview a shared instrument timing edit using the Playlist vocal as the clock.
+    Follow(Follow),
+    /// Apply a ready follow preview as one undoable Playlist edit.
+    ApplyFollow(ApplyFollow),
     /// Match vocal landmarks to beats or a second WAV.
     Sync(SyncVocal),
     /// Save a new snapshot or export to a fresh local output.
@@ -390,6 +394,35 @@ pub struct ProjectAction {
     #[arg(long)]
     #[serde(default)]
     pub pattern: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Follow {
+    /// One-based Playlist lane of the isolated lead vocal. Never edited.
+    #[arg(long)]
+    pub vocal: u32,
+    /// Instrument lanes. Put the beat guide first, e.g. --targets 3,4,7.
+    #[arg(long, required = true, value_delimiter = ',')]
+    pub targets: Vec<u32>,
+    /// Correction amount, 0 to 1 (default 0.8).
+    #[arg(long)]
+    pub strength: Option<f64>,
+    /// Maximum distance from a guide hit, 1..250 ms (default 110).
+    #[arg(long)]
+    pub window_ms: Option<f64>,
+    /// Match only prominent syllable candidates.
+    #[arg(long)]
+    #[serde(default)]
+    pub accents_only: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyFollow {
+    /// Matching preview id from daw_status.follow when state is ready.
+    #[arg(long)]
+    pub id: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]

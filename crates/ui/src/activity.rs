@@ -47,6 +47,11 @@ pub fn describe(command: &Command) -> (&'static str, String) {
                 )
             },
         ),
+        Command::Follow(req) => (
+            "Бит за вокалом",
+            format!("Вокал {} · инструменты {:?}", req.vocal, req.targets),
+        ),
+        Command::ApplyFollow(req) => ("Применение ритма", format!("Версия {}", req.id)),
         Command::Sync(req) => ("Вокал и бит", req.clip.clone()),
         Command::Project(req) => ("Проект", format!("{:?}", req.action)),
         Command::Status => ("Состояние студии", String::new()),
