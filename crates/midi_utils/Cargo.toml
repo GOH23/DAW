@@ -1,0 +1,9 @@
+[package]
+name = "midi_utils"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+project_model.workspace = true

@@ -1,0 +1,167 @@
+//! File I/O, allocation and sample-rate conversion belong on a worker thread.
+use anyhow::{Context, Result, ensure};
+use audioadapter_buffers::owned::InterleavedOwned;
+use rubato::{Fft, FixedSync, Resampler};
+use std::{fs::File, path::Path};
+use symphonia::core::{
+    formats::{TrackType, probe::Hint},
+    io::{MediaSource, MediaSourceStream},
+};
+
+// Bound both the decoded and resampled buffers for the in-memory prototype.
+const MAX_FRAMES: usize = 1 << 24;
+
+pub struct Clip {
+    pub(super) frames: Box<[[f32; 2]]>,
+    pub(super) rate: u32,
+}
+
+impl Clip {
+    pub fn frames(&self) -> &[[f32; 2]] {
+        &self.frames
+    }
+}
+
+pub fn load_wav(path: &Path, output_rate: u32) -> Result<Clip> {
+    decode(Box::new(File::open(path)?), output_rate)
+}
+
+pub fn decode(input: Box<dyn MediaSource>, output_rate: u32) -> Result<Clip> {
+    let source = MediaSourceStream::new(input, Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("wav");
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, source, Default::default(), Default::default())
+        .context("Не удалось прочитать WAV")?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .context("Нет аудиодорожки")?;
+    let id = track.id;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .context("Нет параметров аудио")?;
+    let rate = params.sample_rate.context("Неизвестная частота WAV")?;
+    let channels = params
+        .channels
+        .as_ref()
+        .context("Неизвестное число каналов")?
+        .count();
+    ensure!((1..=2).contains(&channels), "Ожидается моно или стерео WAV");
+    for hz in [rate, output_rate] {
+        ensure!(
+            (8_000..=384_000).contains(&hz),
+            "Частота {hz} Гц вне диапазона 8–384 кГц"
+        );
+    }
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(params, &Default::default())
+        .context("Ожидается WAV PCM или float")?;
+    let mut samples = Vec::<f32>::new();
+    while let Some(packet) = format.next_packet()? {
+        if packet.track_id != id {
+            continue;
+        }
+        let block = decoder.decode(&packet)?;
+        ensure!(
+            block.spec().rate() == rate && block.spec().channels().count() == channels,
+            "Формат WAV изменился во время чтения"
+        );
+        let start = samples.len();
+        let end = start + block.samples_interleaved();
+        ensure!(
+            end <= MAX_FRAMES * channels,
+            "WAV слишком длинный для загрузки в память"
+        );
+        samples.resize(end, 0.0);
+        block.copy_to_slice_interleaved(&mut samples[start..]);
+    }
+
+    let n = samples.len() / channels;
+    ensure!(n > 0, "Пустой WAV");
+    ensure!(
+        samples.iter().all(|v| v.is_finite()),
+        "Некорректные значения PCM"
+    );
+    if rate != output_rate {
+        let expected = (n as u64 * u64::from(output_rate)).div_ceil(u64::from(rate));
+        ensure!(
+            expected <= MAX_FRAMES as u64,
+            "Результат ресемплинга слишком большой"
+        );
+        let input = InterleavedOwned::new_from(samples, channels, n)?;
+        let mut resampler = Fft::<f32>::new(
+            rate as usize,
+            output_rate as usize,
+            1024,
+            channels,
+            FixedSync::Both,
+        )?;
+        samples = resampler.process_all(&input, n, None)?.take_data();
+        // Floating-point ceil in the resampler may add a spurious final frame.
+        samples.truncate(expected as usize * channels);
+    }
+
+    ensure!(
+        samples.iter().all(|v| v.is_finite()),
+        "Некорректный результат ресемплинга"
+    );
+    let frames = samples
+        .chunks_exact(channels)
+        .map(|pair| [pair[0], pair[channels - 1]].map(|v| v.clamp(-1.0, 1.0)))
+        .collect();
+    Ok(Clip {
+        frames,
+        rate: output_rate,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn pcm(channels: u16, samples: &[i16]) -> Box<dyn MediaSource> {
+        let bytes = (samples.len() * 2) as u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+        wav.extend(channels.to_le_bytes());
+        wav.extend(44100u32.to_le_bytes());
+        wav.extend((88200 * u32::from(channels)).to_le_bytes());
+        wav.extend((channels * 2).to_le_bytes());
+        wav.extend(b"\x10\0data");
+        wav.extend(bytes.to_le_bytes());
+        wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        Box::new(Cursor::new(wav))
+    }
+
+    #[test]
+    fn stereo_pcm_preserves_channel_order() {
+        let clip = decode(pcm(2, &[16384, -8192, 0, 0]), 44100).unwrap();
+        assert_eq!(clip.frames(), &[[0.5, -0.25], [0.0, 0.0]]);
+    }
+
+    #[test]
+    fn resampling_preserves_duration_and_duplicates_mono() {
+        let clip = decode(pcm(1, &[16384; 4410]), 48000).unwrap();
+        assert_eq!(clip.frames.len(), 4800);
+        assert!(clip.frames.iter().all(|[l, r]| l == r));
+        assert!((clip.frames[2400][0] - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn two_seconds_at_44100_are_exactly_96000_frames_at_48000() {
+        let clip = decode(pcm(1, &vec![0; 88_200]), 48_000).unwrap();
+        assert_eq!(clip.frames.len(), 96_000);
+    }
+
+    #[test]
+    fn invalid_or_empty_input_is_rejected() {
+        assert!(decode(pcm(1, &[]), 48000).is_err());
+        assert!(decode(pcm(3, &[0; 30]), 48000).is_err());
+        assert!(decode(Box::new(Cursor::new(vec![1; 16])), 48000).is_err());
+    }
+}

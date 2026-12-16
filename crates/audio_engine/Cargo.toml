@@ -1,0 +1,17 @@
+[package]
+name = "audio_engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cpal = "0.18"
+rtrb = "0.3"
+symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm"] }
+rubato = "5.1"
+audioadapter-buffers = "5"
+anyhow = "1"
+
+[dev-dependencies]
+allocation-counter = "0.8"
