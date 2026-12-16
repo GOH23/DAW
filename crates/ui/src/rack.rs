@@ -32,7 +32,9 @@
 //! compiles the updated Pattern.
 
 mod arrangement;
+mod mix;
 pub use arrangement::Mode;
+use audio_engine::mixer::Mix;
 
 use crate::piano_roll::{self, DragMode, DragState, GridPos, PianoRollState};
 use crate::sequencer::{
@@ -50,7 +52,7 @@ use project_model::{
 /// Four inserts keep the one-click assignment flow small while allowing up to
 /// `MAX_RACK_CHANNELS` (8) rack rows: adding a fifth channel and pressing its
 /// insert button reaches `RouteError::NoFreeInsert` in the real product UI.
-pub const SEEDED_INSERTS: usize = 4;
+pub const SEEDED_INSERTS: usize = audio_engine::mixer::INSERTS;
 
 /// Name of the initial one-bar Pattern created with the rack. Steps, the Piano
 /// Roll and ABC import all edit this Pattern object in place.
@@ -76,6 +78,8 @@ pub trait RackTransport {
     /// it; starting the loop and editing while active do.
     fn sample_rate(&self) -> Option<u32>;
 
+    fn set_mix(&mut self, mix: Mix) -> Result<(), String>;
+
     /// Replace the engine's Channel Rack snapshot with `rack`.
     fn set_rack(&mut self, rack: Rack) -> Result<(), String>;
 
@@ -94,6 +98,14 @@ pub trait RackTransport {
 /// observes `AudioEngine::failed` and starts a fresh rack on reconnect, so a
 /// stale-rate snapshot is never installed.
 impl RackTransport for Option<AudioEngine> {
+    fn set_mix(&mut self, mix: Mix) -> Result<(), String> {
+        match self {
+            Some(engine) if !engine.failed() => engine.set_mixer(mix).map_err(|e| e.to_string()),
+            Some(_) => Err("Потеряно соединение с аудиоустройством".into()),
+            None => Ok(()),
+        }
+    }
+
     fn sample_rate(&self) -> Option<u32> {
         self.as_ref()
             .filter(|engine| !engine.failed())
@@ -180,6 +192,7 @@ impl RackRow {
 pub struct ChannelRack {
     project: Project,
     arrangement: arrangement::Arrangement,
+    mix_history: mix::History,
     rows: Vec<RackRow>,
     active: bool,
     /// Monotonic serial used for the unique sampler `AssetId` and the row's
@@ -214,6 +227,7 @@ impl Default for ChannelRack {
         Self {
             project,
             arrangement: arrangement::Arrangement::default(),
+            mix_history: Default::default(),
             rows: Vec::new(),
             active: false,
             next_serial: 1,
@@ -296,9 +310,10 @@ impl ChannelRack {
     pub fn insert_usage(&self) -> (usize, usize) {
         let used = self
             .project
-            .channels
-            .values()
-            .filter(|channel| channel.insert.is_some())
+            .mixer
+            .inserts
+            .keys()
+            .filter(|&&id| self.project.insert_in_use(id))
             .count();
         (used, self.project.mixer.inserts.len())
     }
@@ -336,18 +351,23 @@ impl ChannelRack {
         }
         for (i, clip) in clips.into_iter().enumerate() {
             let steps = std::array::from_fn(|s| beats[i].contains(&s));
-            candidate.add_row(
+            let id = candidate.add_row(
                 format!("{}.wav", crate::factory::SOUNDS[i].0),
                 clip,
                 steps,
                 None,
             )?;
+            candidate.assign_insert(id)?;
         }
         candidate.apply_abc("L:1/16\nK:C\nC2 z E G2 E2 D2 z C E2 D2 |", &mut offline)?;
         candidate.history.clear();
         candidate.seed_song()?;
         candidate.piano.clear_note_state();
-        transport.set_rack(candidate.prospective_rack(None))?;
+        transport.set_rack(
+            candidate
+                .prospective_rack(None)
+                .with_mix(Mix::compile(&candidate.project).map_err(|e| e.to_string())?),
+        )?;
         *self = candidate;
         Ok(())
     }
@@ -396,8 +416,11 @@ impl ChannelRack {
         // clip. Cloning a Clip only shares its PCM buffer.
         let mut rack = self.prospective_rack(None);
         let _ = rack.insert(channel, clip.clone());
-        match transport.map_or(Ok(()), |out| out.set_rack(rack)) {
+        match transport.map_or(Ok(()), |out| {
+            out.set_rack(rack.with_mix(Mix::compile(&self.project).map_err(|e| e.to_string())?))
+        }) {
             Ok(()) => {
+                self.mix_history = Default::default();
                 self.rows.push(RackRow {
                     channel,
                     asset: AssetId(serial),
@@ -471,6 +494,7 @@ impl ChannelRack {
         };
         transport.set_rack(self.prospective_rack(Some(channel)))?;
         self.rows.remove(index);
+        self.mix_history = Default::default();
         let _ = self.project.remove_channel(channel);
         self.history.clear();
         self.arrangement.other_histories.clear();
@@ -1243,6 +1267,13 @@ mod tests {
     }
 
     impl RackTransport for FakeTransport {
+        fn set_mix(&mut self, _: Mix) -> Result<(), String> {
+            if self.fail_set_rack {
+                Err(QUEUE_FULL.to_string())
+            } else {
+                Ok(())
+            }
+        }
         fn sample_rate(&self) -> Option<u32> {
             self.rate
         }
@@ -1378,6 +1409,10 @@ mod tests {
         rack.starter(kit, &mut transport).unwrap();
         assert_eq!(transport.racks.len(), 1);
         assert_eq!(transport.last_rack().len(), 4);
+        assert_eq!(rack.insert_usage(), (4, 4));
+        for (i, row) in rack.rows().iter().enumerate() {
+            assert_eq!(rack.bus(row.channel()), i as u8 + 1);
+        }
         assert_eq!(rack.enabled_steps(), 21);
         assert!(!rack.can_undo());
         rack.start(&mut transport).unwrap();
@@ -1386,6 +1421,102 @@ mod tests {
         assert!(events.iter().any(|entry| entry.2 == 67));
         for row in rack.rows() {
             assert!(events.iter().any(|entry| entry.1 == row.channel()));
+        }
+    }
+
+    #[test]
+    fn mixer_rejection_and_history_preserve_the_running_pattern() {
+        use studio_control::MixEdit;
+        let (mut rack, mut tx, ch) = single_channel_rack();
+        rack.start(&mut tx).unwrap();
+        let initial = rack.mixer().clone();
+        let mut edit = MixEdit {
+            insert: 2,
+            channel: Some(ch.0),
+            pan: Some(-0.2),
+            solo: Some(true),
+            ..Default::default()
+        };
+        tx.fail_set_rack = true;
+        assert_eq!(
+            rack.edit_mix(&edit, false, &mut tx).unwrap_err(),
+            QUEUE_FULL
+        );
+        assert!(rack.connect_free(ch, &mut tx).is_err());
+        assert_eq!(rack.bus(ch), 0);
+        assert_eq!(&initial, rack.mixer());
+        assert!(!rack.mix_available(false));
+        tx.fail_set_rack = false;
+        for db in [-5., -12., -4.] {
+            edit.gain_db = Some(db);
+            rack.edit_mix(&edit, true, &mut tx).unwrap();
+        }
+        rack.end_mix_gesture();
+        let mixed = rack.mixer().clone();
+        assert_eq!(rack.bus(ch), 2);
+        assert!(mixed.inserts[&InsertId(2)].solo);
+        assert_eq!(mixed.inserts[&InsertId(2)].gain_db, -4.);
+        tx.fail_set_rack = true;
+        assert_eq!(rack.recall_mix(false, &mut tx).unwrap_err(), QUEUE_FULL);
+        assert_eq!(rack.mixer(), &mixed);
+        assert!(!rack.mix_available(true));
+        tx.fail_set_rack = false;
+        rack.recall_mix(false, &mut tx).unwrap();
+        assert!(!rack.mix_available(false));
+        assert_eq!(rack.bus(ch), 0);
+        assert_eq!(rack.mixer(), &initial);
+        rack.recall_mix(true, &mut tx).unwrap();
+        assert_eq!(rack.bus(ch), 2);
+        assert_eq!(rack.mixer(), &mixed);
+        rack.clear_solo(&mut tx).unwrap();
+        assert!(rack.mixer().inserts.values().all(|b| !b.solo));
+        assert!(rack.is_active());
+        assert_eq!(tx.starts.len(), 1);
+        assert!(!rack.can_undo());
+    }
+
+    #[test]
+    fn shared_bus_history_and_reused_channel_ids_are_safe() {
+        use studio_control::MixEdit;
+        let (mut rack, mut tx, ch) = single_channel_rack();
+        let two = rack
+            .add_channel("two".into(), tone_clip(1000), &mut tx)
+            .unwrap();
+        for channel in [ch, two] {
+            rack.edit_mix(
+                &MixEdit {
+                    insert: 3,
+                    channel: Some(channel.0),
+                    ..Default::default()
+                },
+                false,
+                &mut tx,
+            )
+            .unwrap();
+        }
+        assert_eq!(rack.insert_usage(), (1, 4));
+        rack.remove_channel(two, &mut tx).unwrap();
+        assert!(!rack.mix_available(false));
+        let new = rack
+            .add_channel("new".into(), tone_clip(1000), &mut tx)
+            .unwrap();
+        assert_eq!(rack.bus(new), 0);
+        assert_eq!(rack.bus(ch), 3);
+        assert!(!rack.mix_available(true));
+        let before = rack.mixer().clone();
+        for value in [
+            serde_json::json!({"insert":3,"pan":1.1,"gain_db":2}),
+            serde_json::json!({"insert":3,"gain_db":7,"channel":new.0}),
+            serde_json::json!({"insert":3,"channel":999,"solo":true}),
+            serde_json::json!({"insert":5,"mute":true}),
+            serde_json::json!({"insert":0,"pan":0}),
+            serde_json::json!({"insert":0,"solo":true}),
+        ] {
+            let edit = serde_json::from_value(value).unwrap();
+            assert!(rack.edit_mix(&edit, false, &mut tx).is_err());
+            assert_eq!(rack.mixer(), &before);
+            assert_eq!(rack.bus(new), 0);
+            assert!(!rack.mix_available(false));
         }
     }
 

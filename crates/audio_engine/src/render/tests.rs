@@ -2130,7 +2130,7 @@ fn stereo_bus_holds_peaks_until_ui_consumes_them() {
     rt.render(&mut [0f32; 1024], 2);
     rt.render(&mut [0f32; 1024], 2);
     let read = |rt: &Renderer| {
-        std::array::from_fn(|i| f32::from_bits(rt.status.peaks[i].swap(0, Relaxed)))
+        std::array::from_fn(|i| f32::from_bits(rt.status.peaks[0][i].swap(0, Relaxed)))
     };
     assert_eq!(read(&rt), [0.75, 0.25]);
     rt.render(&mut [0f32; 1024], 2);

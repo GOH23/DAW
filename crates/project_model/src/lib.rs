@@ -96,6 +96,7 @@ pub struct Playlist {
     pub lanes: Vec<Lane>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Insert {
     pub name: String,
     pub gain_db: f32,
@@ -104,10 +105,11 @@ pub struct Insert {
     pub solo: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mixer {
     pub inserts: BTreeMap<InsertId, Insert>,
     pub master_db: f32,
+    pub master_muted: bool,
 }
 
 pub struct Project {
@@ -236,6 +238,24 @@ impl Project {
         Some(removed)
     }
 
+    pub fn insert_in_use(&self, id: InsertId) -> bool {
+        self.channels.values().any(|c| c.insert == Some(id))
+            || self
+                .playlist
+                .lanes
+                .iter()
+                .flat_map(|lane| &lane.clips)
+                .any(|clip| matches!(clip.source, ClipSource::Audio{insert,..} if insert==id))
+    }
+
+    pub fn free_insert(&self) -> Option<InsertId> {
+        self.mixer
+            .inserts
+            .keys()
+            .copied()
+            .find(|&id| !self.insert_in_use(id))
+    }
+
     /// Idempotent one-click assignment. Playlist audio also reserves inserts.
     pub fn route_to_free_insert(&mut self, channel: ChannelId) -> Result<InsertId, RouteError> {
         let current = self
@@ -245,18 +265,7 @@ impl Project {
         if let Some(id) = current.insert {
             return Ok(id);
         }
-        let id =
-            self.mixer
-                .inserts
-                .keys()
-                .copied()
-                .find(|&id| {
-                    let in_rack = self.channels.values().any(|c| c.insert == Some(id));
-                    let in_playlist = self.playlist.lanes.iter().flat_map(|lane| &lane.clips)
-                .any(|clip| matches!(clip.source, ClipSource::Audio {insert, ..} if insert == id));
-                    !in_rack && !in_playlist
-                })
-                .ok_or(RouteError::NoFreeInsert)?;
+        let id = self.free_insert().ok_or(RouteError::NoFreeInsert)?;
         self.channels
             .get_mut(&channel)
             .ok_or(RouteError::UnknownChannel)?
@@ -441,6 +450,7 @@ mod tests {
             mixer: Mixer {
                 inserts,
                 master_db: 0.,
+                master_muted: false,
             },
         };
         assert_eq!(project.route_to_free_insert(ChannelId(2)), Ok(InsertId(3)));

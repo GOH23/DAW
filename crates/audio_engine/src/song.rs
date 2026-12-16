@@ -1,6 +1,7 @@
 //! Offline compilation of a Playlist into sample-addressable stereo regions.
 //! Every stream is sorted and non-overlapping. The callback follows at most
 //! MAX_STREAMS cursors, without searching the editable project or cloning PCM.
+use crate::mixer::{Buses, INSERTS, MixerDsp};
 use crate::{
     Clip, Rack,
     plan::{Plan, frames_for_tick},
@@ -23,12 +24,19 @@ pub(crate) struct Song {
 
 #[derive(Clone, Debug)]
 struct Region {
+    source: Source,
     start: u64,
     end: u64,
     clip: Clip,
     phase: u64,
     step: u64,
     gain: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    Channel(project_model::ChannelId),
+    Bus(usize),
 }
 
 impl Region {
@@ -61,8 +69,8 @@ impl Song {
     }
 
     /// Calls are consecutive except on wrap, where the renderer resets indices.
-    pub fn sample(&self, at: u64, indices: &mut [usize; MAX_STREAMS]) -> [f32; 2] {
-        let mut mix = [0.; 2];
+    pub fn sample(&self, at: u64, indices: &mut [usize; MAX_STREAMS], mixer: &MixerDsp) -> Buses {
+        let mut mix = Buses::default();
         for (stream, i) in self.streams.iter().zip(indices) {
             if stream.get(*i).is_some_and(|r| r.end <= at) {
                 *i += 1;
@@ -70,9 +78,11 @@ impl Song {
             if let Some(region) = stream.get(*i)
                 && region.start <= at
             {
-                let [l, r] = region.sample(at);
-                mix[0] += l;
-                mix[1] += r;
+                let frame = region.sample(at);
+                match region.source {
+                    Source::Bus(bus) => mix.add(bus, frame),
+                    Source::Channel(ch) => mixer.route(&mut mix, ch, frame),
+                }
             }
         }
         mix
@@ -115,37 +125,42 @@ impl Plan {
                 let right = frame(p.end().context("Переполнение длины Playlist")?)?;
                 ensure!(left < right, "Пустой клип Playlist");
                 frames = frames.max(right);
-                let mut add =
-                    |clip: &Clip, start: u64, skipped: u64, step: u64, gain: f32| -> Result<()> {
-                        ensure!(
-                            clip.rate == rate && !clip.frames.is_empty(),
-                            "Неверная частота или пустой WAV"
-                        );
-                        let limit = (clip.frames.len() as u64)
-                            .checked_mul(UNIT)
-                            .context("Слишком длинный WAV")?;
-                        let Some(phase) = skipped.checked_mul(step).filter(|pos| *pos < limit)
-                        else {
-                            return Ok(());
-                        };
-                        let count = (limit - phase).div_ceil(step);
-                        let end = right.min(start.saturating_add(count));
-                        if !lane.muted && start < end {
-                            ensure!(
-                                regions.len() < MAX_REGIONS,
-                                "Слишком много звуков в Playlist"
-                            );
-                            regions.push(Region {
-                                start,
-                                end,
-                                clip: clip.clone(),
-                                phase,
-                                step,
-                                gain,
-                            });
-                        }
-                        Ok(())
+                let mut add = |clip: &Clip,
+                               start: u64,
+                               skipped: u64,
+                               step: u64,
+                               gain: f32,
+                               source: Source|
+                 -> Result<()> {
+                    ensure!(
+                        clip.rate == rate && !clip.frames.is_empty(),
+                        "Неверная частота или пустой WAV"
+                    );
+                    let limit = (clip.frames.len() as u64)
+                        .checked_mul(UNIT)
+                        .context("Слишком длинный WAV")?;
+                    let Some(phase) = skipped.checked_mul(step).filter(|pos| *pos < limit) else {
+                        return Ok(());
                     };
+                    let count = (limit - phase).div_ceil(step);
+                    let end = right.min(start.saturating_add(count));
+                    if !lane.muted && start < end {
+                        ensure!(
+                            regions.len() < MAX_REGIONS,
+                            "Слишком много звуков в Playlist"
+                        );
+                        regions.push(Region {
+                            source,
+                            start,
+                            end,
+                            clip: clip.clone(),
+                            phase,
+                            step,
+                            gain,
+                        });
+                    }
+                    Ok(())
+                };
                 match p.source {
                     ClipSource::Audio {
                         asset,
@@ -154,7 +169,9 @@ impl Plan {
                         insert,
                     } => {
                         ensure!(
-                            insert == MASTER || project.mixer.inserts.contains_key(&insert),
+                            insert == MASTER
+                                || (insert.0 <= INSERTS as u64
+                                    && project.mixer.inserts.contains_key(&insert)),
                             "Не найден Insert"
                         );
                         let clip = assets.get(&asset).context("Не найден WAV в Playlist")?;
@@ -164,7 +181,14 @@ impl Plan {
                         );
                         ensure!((-48..=0).contains(&gain_db), "Уровень клипа от −48 до 0 дБ");
                         let gain = 10f32.powf(gain_db as f32 / 20.);
-                        add(clip, left, offset_frames, UNIT, gain)?;
+                        add(
+                            clip,
+                            left,
+                            offset_frames,
+                            UNIT,
+                            gain,
+                            Source::Bus(insert.0 as usize),
+                        )?;
                     }
                     ClipSource::Pattern { id, offset } => {
                         let pattern = project
@@ -190,7 +214,14 @@ impl Plan {
                             } else {
                                 (left, frame(offset)? - frame(note.start)?)
                             };
-                            add(clip, start, skipped, step, note.velocity as f32 / 100.)?;
+                            add(
+                                clip,
+                                start,
+                                skipped,
+                                step,
+                                note.velocity as f32 / 100.,
+                                Source::Channel(note.channel),
+                            )?;
                         }
                     }
                 }

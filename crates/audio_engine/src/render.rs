@@ -1,4 +1,5 @@
 use super::{Clip, MAX_VOICES, Rack, Status};
+use crate::mixer::{BUSES, Buses, Mix, MixerDsp};
 use crate::plan::Plan;
 use crate::song::MAX_STREAMS;
 use crate::transport::Cursor;
@@ -27,6 +28,7 @@ pub(super) enum Command {
     /// Install a Channel Rack snapshot; the replaced snapshot goes back
     /// through the retired-rack queue outside the callback.
     SetRack(Rack),
+    SetMix(Mix),
 }
 
 pub(super) struct Control {
@@ -70,14 +72,14 @@ struct LoopPlayback {
 }
 
 impl LoopPlayback {
-    fn song_frame(&mut self) -> Frame {
+    fn song_frame(&mut self, mixer: &MixerDsp) -> Buses {
         let Some(song) = self.plan.song.as_ref() else {
-            return [0.; 2];
+            return Buses::default();
         };
-        let mut frame = song.sample(self.bar_pos, &mut self.streams);
+        let mut frame = song.sample(self.bar_pos, &mut self.streams, mixer);
         if self.fade_in < FADE {
             let gain = self.fade_in as f32 / FADE as f32;
-            frame = frame.map(|v| v * gain);
+            frame = frame.scaled(gain);
             self.fade_in += 1;
         }
         self.bar_pos += 1;
@@ -131,7 +133,7 @@ pub(super) struct Renderer {
     cursor: Option<usize>,
     tail: [Frame; FADE],
     tail_pos: usize,
-    song_tail: [Frame; FADE],
+    song_tail: [Buses; FADE],
     song_tail_pos: usize,
     /// Active Channel Rack snapshot. Empty selects the R2 legacy loop path.
     rack: Rack,
@@ -141,7 +143,7 @@ pub(super) struct Renderer {
     /// Next trigger order handed to a newly started rack voice.
     next_order: u64,
     pitch_steps: [u64; 128],
-    peaks: Frame,
+    mixer: MixerDsp,
 }
 
 pub(super) fn pair(status: Arc<Status>) -> (Control, Renderer) {
@@ -171,12 +173,12 @@ pub(super) fn pair(status: Arc<Status>) -> (Control, Renderer) {
             cursor: None,
             tail: [[0.0; 2]; FADE],
             tail_pos: FADE,
-            song_tail: [[0.; 2]; FADE],
+            song_tail: [Buses::default(); FADE],
             song_tail_pos: FADE,
             rack: Rack::new(),
             voices: [None; MAX_VOICES],
             next_order: 0,
-            peaks: [0.; 2],
+            mixer: MixerDsp::new(),
             pitch_steps: std::array::from_fn(|key| {
                 (2f64.powf((key as f64 - 60.) / 12.) * 4294967296.).round() as u64
             }),
@@ -223,7 +225,7 @@ impl Renderer {
             if playback.plan.song.is_some() {
                 for (i, dst) in self.song_tail.iter_mut().enumerate() {
                     let gain = (FADE - i) as f32 / FADE as f32;
-                    *dst = playback.song_frame().map(|x| x * gain);
+                    *dst = playback.song_frame(&self.mixer).scaled(gain);
                 }
                 self.song_tail_pos = 0;
             }
@@ -314,7 +316,7 @@ impl Renderer {
     // the voices; the gain is the legacy natural fade multiplied by a linear
     // 64-frame release ramp once releasing. No allocation, drop or panic:
     // missing channels, empty clips and exhausted positions just free the slot.
-    fn add_rack_voices(&mut self, frame: &mut Frame) {
+    fn add_rack_voices(&mut self, frame: &mut Buses) {
         let rack = &self.rack;
         for slot in self.voices.iter_mut() {
             let Some(mut voice) = *slot else {
@@ -343,9 +345,11 @@ impl Renderer {
             let a = clip.frames[voice.pos];
             let b = clip.frames[(voice.pos + 1).min(len - 1)];
             let f = voice.phase as f32 / 4294967296.;
-            for ch in 0..2 {
-                frame[ch] += (a[ch] + f * (b[ch] - a[ch])) * gain;
-            }
+            self.mixer.route(
+                frame,
+                voice.channel,
+                std::array::from_fn(|ch| (a[ch] + f * (b[ch] - a[ch])) * gain),
+            );
             let next = voice.step + u64::from(voice.phase);
             voice.pos += (next >> 32) as usize;
             voice.phase = next as u32;
@@ -463,7 +467,11 @@ impl Renderer {
                     self.retire_loop();
                     self.release_rack_voices();
                 }
-                Command::SetRack(rack) => {
+                Command::SetMix(mix) => self.update_mix(mix),
+                Command::SetRack(mut rack) => {
+                    if let Some(mix) = rack.mix.take() {
+                        self.update_mix(mix);
+                    }
                     // Flushed to the retired-rack queue before the next
                     // command is popped; never dropped in the callback.
                     debug_assert!(self.pending_rack.is_none());
@@ -498,19 +506,27 @@ impl Renderer {
         frame
     }
 
-    fn mix_frame(&mut self, song: Frame) -> Frame {
-        let mut frame = self.next_legacy_frame();
-        self.add_rack_voices(&mut frame);
+    fn update_mix(&mut self, mix: Mix) {
+        let idle = self.looping.is_none()
+            && self.cursor.is_none()
+            && self.tail_pos >= FADE
+            && self.song_tail_pos >= FADE
+            && self.voices.iter().all(Option::is_none);
+        self.mixer.set(mix, idle);
+    }
+
+    fn mix_frame(&mut self, mut buses: Buses) -> Frame {
+        let preview = self.next_legacy_frame();
+        self.add_rack_voices(&mut buses);
         if let Some(tail) = self.song_tail.get(self.song_tail_pos) {
-            frame[0] += tail[0];
-            frame[1] += tail[1];
+            buses.combine(*tail);
             self.song_tail_pos += 1;
         }
-        std::array::from_fn(|i| (frame[i] + song[i]).clamp(-1., 1.))
+        self.mixer.process(buses, preview)
     }
 
     fn next_frame(&mut self) -> Frame {
-        self.mix_frame([0.; 2])
+        self.mix_frame(Buses::default())
     }
 
     // Write frames `first..last` (inclusive first, exclusive last) of this
@@ -533,8 +549,6 @@ impl Renderer {
     }
 
     fn write_frame<T: Sample + FromSample<f32>>(&mut self, frame: &mut [T], [l, r]: Frame) {
-        self.peaks[0] = self.peaks[0].max(l.abs());
-        self.peaks[1] = self.peaks[1].max(r.abs());
         if frame.len() == 1 {
             frame[0] = T::from_sample((l + r) * 0.5);
         } else {
@@ -574,7 +588,8 @@ impl Renderer {
     ) {
         if playback.plan.song.is_some() {
             for frame in output.chunks_mut(channels) {
-                let mixed = self.mix_frame(playback.song_frame());
+                let buses = playback.song_frame(&self.mixer);
+                let mixed = self.mix_frame(buses);
                 self.write_frame(frame, mixed);
             }
             return;
@@ -664,7 +679,13 @@ impl Renderer {
     fn publish_status(&self) {
         // One writer, no retry loop on the realtime thread. Concurrent UI
         // resets may retain the last peak for one additional refresh.
-        for (hold, peak) in self.status.peaks.iter().zip(self.peaks) {
+        for (hold, peak) in self
+            .status
+            .peaks
+            .iter()
+            .flatten()
+            .zip(self.mixer.peaks.into_iter().flatten())
+        {
             if peak > f32::from_bits(hold.load(Relaxed)) {
                 hold.store(peak.to_bits(), Relaxed);
             }
@@ -686,7 +707,7 @@ impl Renderer {
 
     // CPAL provides complete interleaved frames. Extra device channels stay silent.
     pub fn render<T: Sample + FromSample<f32>>(&mut self, output: &mut [T], channels: usize) {
-        self.peaks = [0.; 2];
+        self.mixer.peaks = [[0.; 2]; BUSES];
         self.apply_commands();
         if channels == 0 {
             self.publish_status();

@@ -2,6 +2,7 @@
 //! Rack voice pool. Only the renderer runs in CPAL's data callback.
 #![forbid(unsafe_code)]
 
+pub mod mixer;
 pub mod plan;
 pub mod rack;
 mod render;
@@ -39,7 +40,7 @@ struct Status {
     loop_position: AtomicU64,
     failed: AtomicBool,
     xruns: AtomicUsize,
-    peaks: [AtomicU32; 2],
+    peaks: [[AtomicU32; 2]; mixer::BUSES],
 }
 
 /// Owned by the GUI. Drop the stream before the queues.
@@ -177,6 +178,11 @@ impl AudioEngine {
         self.control.send(Command::SetRack(rack))
     }
 
+    /// Publish all routing, fader and switch changes at one block boundary.
+    pub fn set_mixer(&mut self, mix: mixer::Mix) -> Result<()> {
+        self.control.send(Command::SetMix(mix))
+    }
+
     /// Call on the control thread, including while playback is idle.
     ///
     /// Frees retired PCM buffers, replaced/stopped loop plans and replaced
@@ -207,10 +213,17 @@ impl AudioEngine {
         self.status.failed.load(Relaxed)
     }
 
+    /// Post-fader peaks before output clipping. Index 0 is Master, then Inserts.
+    pub fn take_mixer_peaks(&self) -> [[f32; 2]; mixer::BUSES] {
+        std::array::from_fn(|b| {
+            std::array::from_fn(|i| f32::from_bits(self.status.peaks[b][i].swap(0, Relaxed)))
+        })
+    }
+
     /// Stereo bus peaks since the last UI update. The two independent peak
     /// holds are approximate across a simultaneous render and meter refresh.
     pub fn take_peaks(&self) -> [f32; 2] {
-        std::array::from_fn(|i| f32::from_bits(self.status.peaks[i].swap(0, Relaxed)))
+        std::array::from_fn(|i| f32::from_bits(self.status.peaks[0][i].swap(0, Relaxed)))
     }
 
     pub fn xruns(&self) -> usize {

@@ -579,6 +579,9 @@ impl Sampler {
             });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
+            if ui.available_width() < 660. {
+                ui.spacing_mut().button_padding.x = 4.;
+            }
             if ui.button("+ Трек").clicked() {
                 self.timeline.pattern_focus = false;
                 self.error = self.rack.add_lane(&mut self.engine).err()
@@ -603,11 +606,13 @@ impl Sampler {
                 self.error = duplicate(&mut self.rack, s, &mut self.engine).err()
             }
             if let (Some(s), Some(mut p)) = (slot, wav)
-                && let ClipSource::Audio { gain_db, .. } = &mut p.source
+                && let ClipSource::Audio {
+                    gain_db, insert, ..
+                } = &mut p.source
             {
-                let before = *gain_db;
+                let before = (*gain_db, *insert);
                 egui::ComboBox::from_id_salt("clip-trim-db")
-                    .width(100.)
+                    .width(74.)
                     .selected_text(format!("{} дБ", gain_db))
                     .show_ui(ui, |ui| {
                         for db in [0, -1, -3, -6, -9, -12, -15, -18, -24, -36, -48] {
@@ -616,7 +621,10 @@ impl Sampler {
                     })
                     .response
                     .on_hover_text("Уровень этого клипа WAV");
-                if *gain_db != before {
+                let mut bus = insert.0 as u8;
+                super::mixer::route_menu(ui, "clip-insert", &mut bus);
+                *insert = project_model::InsertId(bus.into());
+                if (*gain_db, *insert) != before {
                     self.timeline.pattern_focus = false;
                     self.error = self.rack.place(Some(s), s.lane, p, &mut self.engine).err();
                 }

@@ -89,6 +89,7 @@ pub fn transport_icon(ui: &mut Ui, play: bool, ready: bool) -> egui::Response {
 }
 
 pub fn bar(ui: &mut Ui, s: &mut Sampler, left: &mut bool, right: &mut bool) {
+    s.desk.update(ui, s.engine.as_ref());
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing = vec2(8., 4.);
         let wide = ui.max_rect().width() >= 1148.;
@@ -193,12 +194,8 @@ pub fn bar(ui: &mut Ui, s: &mut Sampler, left: &mut bool, right: &mut bool) {
 fn meter(ui: &mut Ui, s: &mut Sampler, width: f32) {
     let (r, response) = ui.allocate_exact_size(vec2(width, 32.), Sense::hover());
     response.on_hover_text("Пиковый уровень стереошины · dBFS");
-    let peaks = s.engine.as_ref().map_or([0.; 2], AudioEngine::take_peaks);
-    let release = ui.input(|i| i.stable_dt) * 28.;
     let p = ui.painter();
-    for (i, peak) in peaks.into_iter().enumerate() {
-        let db = 20. * peak.max(0.001).log10();
-        s.meters[i] = db.max(s.meters[i] - release).max(-60.);
+    for (i, db) in s.desk.db[0].into_iter().enumerate() {
         let y = r.top() + 9. + 14. * i as f32;
         p.text(
             pos2(r.left(), y),
@@ -212,7 +209,7 @@ fn meter(ui: &mut Ui, s: &mut Sampler, width: f32) {
         for bar in 0..n {
             let frac = bar as f32 / n as f32;
             let tick = frac * 60. - 60.;
-            let color = if s.meters[i] <= tick {
+            let color = if db <= tick {
                 EDGE
             } else if tick >= -3. {
                 Color32::LIGHT_RED
@@ -230,21 +227,17 @@ fn meter(ui: &mut Ui, s: &mut Sampler, width: f32) {
                 color,
             );
         }
-        let label = if s.meters[i] <= -60. {
+        let label = if db <= -60. {
             "-INF".into()
         } else {
-            format!("{:.1}", s.meters[i])
+            format!("{:.1}", db)
         };
         p.text(
             pos2(r.right(), y),
             Align2::RIGHT_CENTER,
             label,
             FontId::monospace(11.),
-            if s.meters[i] >= 0. {
-                Color32::LIGHT_RED
-            } else {
-                MUTED
-            },
+            if db >= 0. { Color32::LIGHT_RED } else { MUTED },
         );
     }
 }
@@ -280,6 +273,7 @@ impl Sampler {
         let mut toggled = None;
         let mut remove = None;
         let mut insert = None;
+        let all_assigned = self.rack.insert_usage().0 >= rack::SEEDED_INSERTS;
         let mut choose = None;
         let mut expand = false;
         let mut add = false;
@@ -401,7 +395,11 @@ impl Sampler {
                                     )
                                     .fill(if assigned.is_some() { INSERT_ON } else { BG }),
                                 )
-                                .on_hover_text("Назначить свободный канал микшера")
+                                .on_hover_text(if assigned.is_some() || all_assigned {
+                                    "Открыть микшер · F9"
+                                } else {
+                                    "Назначить свободный канал микшера"
+                                })
                                 .clicked()
                             {
                                 insert = Some(ch);

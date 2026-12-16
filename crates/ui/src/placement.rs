@@ -2,7 +2,7 @@
 //! disturbing the sampler. Validate the destination again at commit time.
 use super::{Clip, EditorTab, Sampler, sequencer::BAR_TICKS};
 use anyhow::{Context, Result, ensure};
-use project_model::{ClipSource, MASTER, PPQ, PatternId, Placement};
+use project_model::{ClipSource, InsertId, PPQ, PatternId, Placement};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use studio_control::Place;
@@ -33,11 +33,11 @@ pub fn arrangement(s: &Sampler, offset: u32) -> Value {
                     asset,
                     offset_frames,
                     gain_db,
-                    ..
+                    insert,
                 } => json!({
                     "wav":rack.asset(asset).map(|(label,_)|label),
                     "offset_frames":offset_frames,
-                    "gain_db":gain_db
+                    "gain_db":gain_db,"insert":insert.0
                 }),
             };
             json!({
@@ -68,6 +68,12 @@ impl Destination {
             req.gain_db
                 .is_none_or(|v| req.name.is_some() && (-48..=0).contains(&v)),
             "Уровень от −48 до 0 дБ применим только к WAV"
+        );
+        ensure!(
+            req.insert.is_none_or(
+                |v| req.name.is_some() && usize::from(v) <= audio_engine::mixer::INSERTS
+            ),
+            "Выход WAV — Master (0) или Insert 1–4"
         );
         let beat = req.beat.unwrap_or(1);
         ensure!(
@@ -115,6 +121,7 @@ struct Pending {
     target: Destination,
     epoch: u64,
     gain_db: i8,
+    insert: InsertId,
     rate: u32,
     name: String,
     decoded: oneshot::Receiver<Result<Clip>>,
@@ -174,6 +181,7 @@ impl Inserts {
                 target,
                 epoch: s.project_epoch,
                 gain_db: req.gain_db.unwrap_or_default(),
+                insert: InsertId(u64::from(req.insert.unwrap_or_default())),
                 rate,
                 name,
                 decoded,
@@ -211,7 +219,7 @@ impl Inserts {
             let source = ClipSource::Audio {
                 asset,
                 offset_frames: 0,
-                insert: MASTER,
+                insert: p.insert,
                 gain_db: p.gain_db,
             };
             let label = if p.name.ends_with("-vocals.wav") {
@@ -253,6 +261,8 @@ mod tests {
             json!({"bar":1,"pattern":1,"lane":0}),
             json!({"bar":1,"pattern":1,"lane":5}),
             json!({"bar":1,"pattern":1,"name":"x.wav"}),
+            json!({"bar":1,"pattern":1,"insert":1}),
+            json!({"bar":1,"name":"x.wav","insert":5}),
             json!({"bar":1,"pattern":1,"gain_db":-3}),
             json!({"bar":1,"name":"x.wav","gain_db":1}),
             json!({"bar":1,"name":"x.wav","gain_db":-49}),
@@ -271,6 +281,7 @@ mod tests {
             name: None,
             pattern: Some(pattern),
             gain_db: None,
+            insert: None,
             bar: 3,
             beat: Some(2),
             lane: None,
@@ -318,6 +329,7 @@ mod tests {
             },
             epoch: 0,
             gain_db: 0,
+            insert: project_model::MASTER,
             rate: 48000,
             name: "x.wav".into(),
             client: Some("Студия".into()),

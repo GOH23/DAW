@@ -37,7 +37,6 @@ impl Studio {
     pub fn new(source: Option<PathBuf>, control: bool, single: bool) -> Self {
         let mut sampler = Sampler {
             starter: !single && source.is_none(),
-            meters: [-60.; 2],
             source,
             ..Default::default()
         };
@@ -120,6 +119,19 @@ impl Studio {
                 let id = self.models.create(&req, input, s.rack.bpm())?;
                 return Ok(json!({"accepted":true,"id":id,"native":self.models.status()}));
             }
+            Command::Mixer(edit) => {
+                anyhow::ensure!(
+                    !s.starter && !(s.loading.is_some() && s.rack.is_empty()),
+                    "Дождитесь загрузки стойки"
+                );
+                s.rack
+                    .edit_mix(&edit, false, &mut s.engine)
+                    .map_err(anyhow::Error::msg)?;
+                if edit.show {
+                    s.editor_tab = super::EditorTab::Mixer;
+                }
+                return Ok(json!({"accepted":true,"mixer":s.mixer_status()}));
+            }
             Command::Status => {
                 return Ok(json!({
                     "audio": engine.map(|e| {
@@ -143,6 +155,7 @@ impl Studio {
                         "active": s.rack.is_active(),
                         "bpm": s.rack.bpm(),
                     },
+                    "mixer":s.mixer_status(),
                     "flash":self.flash.status(),
                     "playlist": {
                         "mode": if s.rack.mode()==super::Mode::Song {"song"}else{"pattern"},
@@ -386,6 +399,7 @@ impl Studio {
                         lane: None,
                         pattern: None,
                         gain_db: None,
+                        insert: None,
                     });
                 }
             });

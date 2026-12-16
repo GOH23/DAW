@@ -22,9 +22,16 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default)]
 pub struct Rack {
     clips: BTreeMap<ChannelId, Clip>,
+    pub(crate) mix: Option<crate::mixer::Mix>,
 }
 
 impl Rack {
+    /// Publish initial routing atomically with a new set of rack voices.
+    pub fn with_mix(mut self, mix: crate::mixer::Mix) -> Self {
+        self.mix = Some(mix);
+        self
+    }
+
     /// Create an empty rack. An empty active rack selects the R2 legacy
     /// single-voice loop path in the renderer.
     pub fn new() -> Self {

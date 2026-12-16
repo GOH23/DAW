@@ -6,6 +6,7 @@ mod creation;
 mod design;
 mod factory;
 mod flash;
+mod mixer;
 mod model_cli;
 mod models;
 mod piano_roll;
@@ -118,22 +119,21 @@ struct Prepared {
     clip: Clip,
 }
 
-/// Which editor occupies the lower panel of the studio window. The waveform,
-/// manual Play/Stop controls and the shared BPM/loop bar stay visible in both
-/// modes. Playlist can also pin the Channel Rack under the arrangement.
+/// The Mixer uses the waveform space for taller faders. The shared transport stays visible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum EditorTab {
     #[default]
     Rack,
     PianoRoll,
     Playlist,
+    Mixer,
 }
 
 #[derive(Default)]
 struct Sampler {
     project_epoch: u64,
     starter: bool,
-    meters: [f32; 2],
+    desk: mixer::Desk,
     engine: Option<AudioEngine>,
     /// Channel Rack: project channels, pattern-backed steps, history and the
     /// local loop flag.
@@ -166,6 +166,7 @@ impl Sampler {
                 self.project_epoch += 1;
                 self.rack = ChannelRack::default();
                 self.timeline = playlist::Timeline::default();
+                self.desk = Default::default();
                 self.current_clip = None;
                 self.wave = None;
                 self.engine = Some(engine);
@@ -377,8 +378,12 @@ impl Sampler {
     }
 
     fn assign_insert(&mut self, channel: ChannelId) {
-        let result = self.rack.assign_insert(channel);
-        self.error = result.err();
+        self.rack.select_channel(channel);
+        if self.rack.bus(channel) > 0 || self.rack.insert_usage().0 >= rack::SEEDED_INSERTS {
+            self.editor_tab = EditorTab::Mixer;
+        } else {
+            self.error = self.rack.connect_free(channel, &mut self.engine).err();
+        }
     }
 
     /// Keyboard shortcuts for the pattern history and note deletion. They are
@@ -406,6 +411,12 @@ impl Sampler {
                     || input.consume_key(egui::Modifiers::NONE, Key::Backspace));
             (undo, redo_shift_z || redo_y, delete)
         });
+        if self.editor_tab == EditorTab::Mixer {
+            if undo || redo {
+                self.error = self.rack.recall_mix(redo, &mut self.engine).err();
+            }
+            return;
+        }
         if self.editor_tab == EditorTab::Playlist
             && !(self.timeline.pattern_focus && (undo || redo))
         {
@@ -467,7 +478,22 @@ impl Sampler {
             {
                 self.editor_tab = EditorTab::PianoRoll;
             }
+            if ui
+                .add(tab_button(
+                    "Микшер",
+                    82.,
+                    self.editor_tab == EditorTab::Mixer,
+                ))
+                .on_hover_text("Стереомикшер · F9")
+                .clicked()
+            {
+                self.editor_tab = EditorTab::Mixer;
+            }
             ui.separator();
+            if self.editor_tab == EditorTab::Mixer {
+                self.mix_actions(ui);
+                return;
+            }
             let mut id = self.rack.pattern_id();
             egui::ComboBox::from_id_salt("active-pattern")
                 .width(112.)
@@ -490,13 +516,18 @@ impl Sampler {
                 self.timeline.use_wav = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if ui.available_width() >= 104. {
+                    "+ В стойку"
+                } else {
+                    "+ WAV"
+                };
                 if ui
                     .add_enabled(
                         self.current_clip.is_some()
                             && !self.rack.is_active()
                             && self.loading.is_none()
                             && self.rack.len() < audio_engine::MAX_RACK_CHANNELS,
-                        panel_button("+ В стойку", 104., false),
+                        panel_button(label, ui.available_width().min(104.), false),
                     )
                     .on_hover_text(
                         "Добавить выбранный WAV как отдельный канал при остановленном цикле",
@@ -553,34 +584,45 @@ impl Sampler {
             .frame(egui::Frame::new().fill(BG).inner_margin(14))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 10.);
-                let rack_tab = self.editor_tab == EditorTab::Rack;
-                let name = if self.loading.is_some() {
-                    "Загрузка…".into()
-                } else {
-                    wav_label(self.source.as_deref())
-                };
-                let h = if rack_tab {
-                    (ui.available_height() * 0.22).clamp(109., 208.)
-                } else {
-                    90.
-                };
-                let wave = waveform::draw(ui, self.wave.as_ref(), position, h, &name);
-                if self.editor_tab == EditorTab::Playlist
-                    && wave.drag_started()
-                    && self.loading.is_none()
-                    && let Some(clip) = &self.current_clip
+                if !ui.ctx().text_edit_focused()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F9))
                 {
-                    wave.dnd_set_drag_payload(playlist::WavDrop(name, clip.clone()));
+                    self.editor_tab = EditorTab::Mixer;
                 }
-                if wave.clicked()
-                    && self.loading.is_none()
-                    && let Some(engine) = self.engine.as_mut().filter(|e| !e.failed())
-                {
-                    self.error = engine.trigger().err().map(|e| e.to_string());
+                let rack_tab = self.editor_tab == EditorTab::Rack;
+                if self.editor_tab != EditorTab::Mixer {
+                    let name = if self.loading.is_some() {
+                        "Загрузка…".into()
+                    } else {
+                        wav_label(self.source.as_deref())
+                    };
+                    let h = if rack_tab {
+                        (ui.available_height() * 0.22).clamp(109., 208.)
+                    } else {
+                        90.
+                    };
+                    let wave = waveform::draw(ui, self.wave.as_ref(), position, h, &name);
+                    if self.editor_tab == EditorTab::Playlist
+                        && wave.drag_started()
+                        && self.loading.is_none()
+                        && let Some(clip) = &self.current_clip
+                    {
+                        wave.dnd_set_drag_payload(playlist::WavDrop(name, clip.clone()));
+                    }
+                    if wave.clicked()
+                        && self.loading.is_none()
+                        && let Some(engine) = self.engine.as_mut().filter(|e| !e.failed())
+                    {
+                        self.error = engine.trigger().err().map(|e| e.to_string());
+                    }
                 }
                 self.editor_bar(ui);
                 let dual = rack_tab && !self.rack.is_empty() && ui.available_height() >= 387.;
                 self.handle_shortcuts(ui, dual || self.editor_tab == EditorTab::PianoRoll);
+                if self.editor_tab == EditorTab::Mixer {
+                    self.show_mixer(ui);
+                    return;
+                }
                 if self.editor_tab == EditorTab::Playlist {
                     self.show_playlist(ui, song_tick, current, sample_rate);
                     return;

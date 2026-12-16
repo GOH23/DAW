@@ -42,10 +42,28 @@ pub fn describe(command: &Command) -> (&'static str, String) {
                 Playback::Pattern => "Pattern".into(),
             },
         ),
+        Command::Mixer(r) => {
+            let mut fields = vec![crate::mixer::bus_name(r.insert)];
+            if let Some(ch) = r.channel {
+                fields.push(format!("канал {ch}"));
+            }
+            if let Some(db) = r.gain_db {
+                fields.push(format!("{db:+.1} дБ"));
+            }
+            if let Some(pan) = r.pan {
+                fields.push(format!("PAN {pan:+.2}"));
+            }
+            for (name, value) in [("MUTE", r.mute), ("SOLO", r.solo)] {
+                if let Some(v) = value {
+                    fields.push(format!("{name} {}", if v { "вкл" } else { "выкл" }));
+                }
+            }
+            ("Микшер", fields.join(" · "))
+        }
         Command::Place(r) => (
             "Вставка в Playlist",
             format!(
-                "{} · такт {} · доля {} · {}{}",
+                "{} · такт {} · доля {} · {}{}{}",
                 r.name
                     .clone()
                     .unwrap_or_else(|| format!("Паттерн {}", r.pattern.unwrap_or_default())),
@@ -53,7 +71,9 @@ pub fn describe(command: &Command) -> (&'static str, String) {
                 r.beat.unwrap_or(1),
                 r.lane
                     .map_or("новая дорожка".into(), |l| format!("трек {l}")),
-                r.gain_db.map_or_else(String::new, |v| format!(" · {v} дБ"))
+                r.gain_db.map_or_else(String::new, |v| format!(" · {v} дБ")),
+                r.insert
+                    .map_or_else(String::new, |v| format!(" · {}", crate::mixer::bus_name(v)))
             ),
         ),
         Command::Create(r) => {

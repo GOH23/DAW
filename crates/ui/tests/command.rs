@@ -37,8 +37,8 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
-    for name in ["daw_create", "daw_place", "daw_arrangement"] {
+    assert_eq!(tools.len(), 15);
+    for name in ["daw_create", "daw_place", "daw_arrangement", "daw_mixer"] {
         assert!(tools.iter().any(|t| t["name"] == name));
     }
     assert!(tools.iter().any(|t| t["name"] == "daw_transport"));

@@ -128,6 +128,10 @@ pub struct Place {
     #[arg(long, allow_negative_numbers = true, requires = "name")]
     #[schemars(range(min=-48,max=0))]
     pub gain_db: Option<i8>,
+    /// WAV only. Route to Master (0, default) or Insert 1..4.
+    #[arg(long, requires = "name")]
+    #[schemars(range(min = 0, max = 4))]
+    pub insert: Option<u8>,
     /// One-based target bar.
     #[arg(long)]
     #[schemars(range(min = 1, max = 1024))]
@@ -138,6 +142,35 @@ pub struct Place {
     /// One-based track number. Omit to create a new track in the same undo step.
     #[arg(long)]
     pub lane: Option<u32>,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MixEdit {
+    /// 0 = Master, 1..4 = Inserts. Omitted fields keep their values.
+    #[arg(value_parser=clap::value_parser!(u8).range(0..=4))]
+    #[schemars(range(min = 0, max = 4))]
+    pub insert: u8,
+    /// Fader in dB. -60 means silence.
+    #[arg(long, allow_negative_numbers = true)]
+    #[schemars(range(min=-60,max=6))]
+    pub gain_db: Option<f32>,
+    /// Insert stereo balance: -1 left, 0 centre, 1 right.
+    #[arg(long, allow_negative_numbers = true)]
+    #[schemars(range(min=-1,max=1))]
+    pub pan: Option<f32>,
+    #[arg(long)]
+    pub mute: Option<bool>,
+    /// Inserts only. Several can be soloed. Mute wins.
+    #[arg(long)]
+    pub solo: Option<bool>,
+    /// Route an existing rack channel id from daw_status.mixer.channels to this bus.
+    #[arg(long)]
+    pub channel: Option<u64>,
+    /// Open the Mixer tab in the studio.
+    #[arg(long)]
+    #[serde(default)]
+    pub show: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
@@ -157,6 +190,8 @@ pub enum Command {
     Arrangement(Page),
     /// Add a library WAV or linked pattern to the Playlist.
     Place(Place),
+    /// Adjust the live stereo mix or route a rack channel.
+    Mixer(MixEdit),
     /// Create music, vocals, samples, melodies or stems with installed models.
     Create(Create),
     /// Play the current clip from the beginning.

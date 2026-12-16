@@ -692,6 +692,7 @@ impl Models {
                             lane: None,
                             pattern: None,
                             gain_db: None,
+                            insert: None,
                         });
                     }
                 });
