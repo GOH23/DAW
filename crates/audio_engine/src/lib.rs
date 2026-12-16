@@ -1,7 +1,9 @@
 //! Single-voice sample player. Only the renderer runs in CPAL's data callback.
 #![forbid(unsafe_code)]
 
+pub mod plan;
 mod render;
+pub mod transport;
 mod wav;
 
 pub use wav::{Clip, decode as decode_wav, load_wav};

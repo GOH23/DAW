@@ -12,6 +12,8 @@ symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm
 rubato = "5.1"
 audioadapter-buffers = "5"
 anyhow = "1"
+midi_utils = { path = "../midi_utils" }
+project_model = { path = "../project_model" }
 
 [dev-dependencies]
 allocation-counter = "0.8"
