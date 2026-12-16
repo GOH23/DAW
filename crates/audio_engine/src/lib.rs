@@ -16,12 +16,14 @@ use cpal::{
 use render::{Command, Control, Renderer};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
 
 #[derive(Default)]
 struct Status {
     position: AtomicUsize,
+    looping: AtomicBool,
+    loop_position: AtomicU64,
     failed: AtomicBool,
     xruns: AtomicUsize,
 }
@@ -87,11 +89,42 @@ impl AudioEngine {
         self.control.send(Command::Trigger)
     }
 
+    /// Queue a compiled loop plan and start its 4/4 bar at frame 0.
+    ///
+    /// The ready `Plan` travels through the bounded command queue; the audio
+    /// callback only reads its immutable event slice. The previous plan, if
+    /// any, is handed back through the retired queue and is freed outside the
+    /// callback — call [`AudioEngine::collect_retired`] regularly, including
+    /// while idle. A plan compiled from an empty pattern is a valid silent loop;
+    /// a raw default `Plan` without frames is refused and returned.
+    ///
+    /// Starting a loop does not stop an ordinary one-shot voice by itself:
+    /// scheduled `NoteOn` events (re)trigger the current WAV from frame 0 at
+    /// their absolute frames, while scheduled `NoteOff` events do not gate the
+    /// one-shot voice.
+    pub fn start_loop(&mut self, plan: plan::Plan) -> Result<()> {
+        self.control.send(Command::StartLoop(plan))
+    }
+
+    /// Stop the bar loop and return its plan through the retired queue.
+    ///
+    /// A voice last started by a loop trigger is faded out. A voice started
+    /// with [`AudioEngine::trigger`] keeps playing, so ordinary WAV listening
+    /// is not interrupted by stopping the loop.
+    pub fn stop_loop(&mut self) -> Result<()> {
+        self.control.send(Command::StopLoop)
+    }
+
+    /// Stop all sound: the one-shot voice and any running loop. The loop plan,
+    /// if any, is returned through the retired queue.
     pub fn stop(&mut self) -> Result<()> {
         self.control.send(Command::Stop)
     }
 
     /// Call on the control thread, including while playback is idle.
+    ///
+    /// Frees retired PCM buffers and replaced/stopped loop plans outside the
+    /// audio callback.
     pub fn collect_retired(&mut self) {
         self.control.collect_retired();
     }
@@ -99,6 +132,19 @@ impl AudioEngine {
     /// Approximate render cursor in frames. Zero when idle.
     pub fn position(&self) -> usize {
         self.status.position.load(Relaxed)
+    }
+
+    /// Approximate transport position inside the loop bar in frames
+    /// (`0..plan.frames()`), or `None` while no loop is active.
+    ///
+    /// Read from the atomics published once per rendered block; the value is
+    /// the bar position after the latest callback block and is intended for UI
+    /// highlighting, not for sample-accurate scheduling.
+    pub fn loop_position(&self) -> Option<u64> {
+        self.status
+            .looping
+            .load(Relaxed)
+            .then(|| self.status.loop_position.load(Relaxed))
     }
 
     pub fn failed(&self) -> bool {

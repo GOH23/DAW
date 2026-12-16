@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 audio_engine.workspace = true
+project_model.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.18"
 ai_bridge.workspace = true

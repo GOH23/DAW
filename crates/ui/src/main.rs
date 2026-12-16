@@ -2,6 +2,7 @@
 
 mod agents;
 mod flash;
+mod sequencer;
 mod studio;
 mod waveform;
 
@@ -10,6 +11,7 @@ use studio_control::Profile;
 
 use audio_engine::{AudioEngine, Clip, decode_wav, load_wav};
 use eframe::egui::{self, Align, Button, Color32, Key, Layout, RichText, Ui, pos2, vec2};
+use sequencer::{STEP_COUNT, STEP_TICKS, Sequencer};
 use std::{
     io::Cursor,
     path::PathBuf,
@@ -23,6 +25,8 @@ const INK: Color32 = Color32::from_rgb(235, 239, 248);
 const MUTED: Color32 = Color32::from_rgb(158, 170, 192);
 const MINT: Color32 = Color32::from_rgb(91, 226, 189);
 const PANEL: Color32 = Color32::from_rgb(48, 55, 69);
+const BUTTON_OFF: Color32 = Color32::from_rgb(36, 42, 54);
+const ACCENT: Color32 = Color32::from_rgb(255, 170, 97);
 
 #[derive(Parser)]
 #[command(name = "daw", about = "Rust DAW · ACE Music V1 Flash · MCP")]
@@ -87,6 +91,7 @@ struct Prepared {
 #[derive(Default)]
 struct Sampler {
     engine: Option<AudioEngine>,
+    sequencer: Sequencer,
     source: Option<PathBuf>,
     wave: Option<Waveform>,
     loading: Option<Receiver<Result<Prepared, String>>>,
@@ -95,6 +100,7 @@ struct Sampler {
 
 impl Sampler {
     fn connect(&mut self) {
+        self.sequencer.stop_without_command();
         self.engine = None;
         self.wave = None;
         self.loading = None;
@@ -138,6 +144,7 @@ impl Sampler {
         engine.collect_retired();
         if engine.failed() {
             self.error = Some("Потеряно соединение с аудиоустройством".into());
+            self.sequencer.stop_without_command();
             return;
         }
         let Some(rx) = &self.loading else { return };
@@ -209,6 +216,8 @@ impl Sampler {
                 input.consume_key(egui::Modifiers::NONE, Key::Space) && fresh
             });
         let stop = !editing && ui.input(|input| input.key_pressed(Key::Escape));
+        let mut advance = false;
+        let mut halting = false;
         ui.horizontal(|ui| {
             let label = if active {
                 "     С начала"
@@ -243,18 +252,223 @@ impl Sampler {
                 ui.label(RichText::new(text).monospace().color(MUTED));
             });
             if ready && (play.clicked() || trigger || halt.clicked() || stop) {
-                let result = if halt.clicked() || stop {
-                    engine.stop()
-                } else {
-                    engine.trigger()
-                };
-                self.error = result.err().map(|err| err.to_string());
+                halting = halt.clicked() || stop;
+                advance = true;
             }
         });
+        if advance {
+            let result = if halting {
+                engine.stop()
+            } else {
+                engine.trigger()
+            };
+            let ok = result.is_ok();
+            self.error = result.err().map(|err| err.to_string());
+            if ok && halting {
+                // Global Stop/Esc silences the loop too (Command::Stop in the
+                // engine); the sequencer only mirrors that locally.
+                self.sequencer.stop_without_command();
+            }
+        }
     }
 }
 
 impl Sampler {
+    fn toggle_step(&mut self, index: usize) {
+        let rate = self
+            .engine
+            .as_ref()
+            .map_or(48_000, |engine| engine.sample_rate());
+        let result = self.sequencer.toggle_step(index, &mut self.engine, rate);
+        self.error = result.err();
+    }
+
+    fn set_bpm(&mut self, bpm: f64) {
+        let rate = self
+            .engine
+            .as_ref()
+            .map_or(48_000, |engine| engine.sample_rate());
+        let result = self.sequencer.set_bpm(bpm, &mut self.engine, rate);
+        self.error = result.err();
+    }
+
+    fn start_loop(&mut self) {
+        let Some(rate) = self
+            .engine
+            .as_ref()
+            .filter(|engine| !engine.failed())
+            .map(|engine| engine.sample_rate())
+        else {
+            self.error = Some("Нет аудиовыхода".into());
+            return;
+        };
+        if self.wave.is_none() {
+            self.error = Some("Семпл не загружен".into());
+            return;
+        }
+        let result = self.sequencer.start(&mut self.engine, rate);
+        self.error = result.err();
+    }
+
+    fn stop_loop(&mut self) {
+        let result = self.sequencer.stop(&mut self.engine);
+        self.error = result.err();
+    }
+
+    fn sequence_panel(&mut self, ui: &mut Ui, loop_position: Option<u64>, sample_rate: u32) {
+        let enabled = *self.sequencer.enabled();
+        let active = self.sequencer.is_active();
+        let bpm = self.sequencer.bpm();
+        let engine_ok = self.engine.as_ref().is_some_and(|engine| !engine.failed());
+        let ready = engine_ok && self.wave.is_some();
+        let current = loop_position.map(|position| sequencer::step_at(position, bpm, sample_rate));
+
+        let mut toggled = None;
+        let mut edited_bpm = None;
+        let mut start_clicked = false;
+        let mut stop_clicked = false;
+
+        egui::Frame::new()
+            .fill(PANEL)
+            .corner_radius(8)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8., 6.);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Цикл · такт 4/4")
+                            .strong()
+                            .size(16.)
+                            .color(INK),
+                    );
+                    ui.label(
+                        RichText::new(format!("1/16 = {STEP_TICKS} тиков"))
+                            .size(12.)
+                            .color(MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if active {
+                            "Остановить цикл"
+                        } else {
+                            "Запустить цикл"
+                        };
+                        let enabled_btn = if active { engine_ok } else { ready };
+                        let response = ui
+                            .add_enabled(enabled_btn, button(label, 140., !active))
+                            .on_hover_text(if active {
+                                "Остановить перебор шагов; обычное прослушивание WAV продолжится"
+                            } else if !ready {
+                                "Загрузите WAV и подключите аудиовыход"
+                            } else {
+                                "Один такт 4/4 с шага 1: включённые шаги перезапускают текущий WAV"
+                            });
+                        if response.clicked() {
+                            if active {
+                                stop_clicked = true;
+                            } else {
+                                start_clicked = true;
+                            }
+                        }
+                        ui.add_space(2.);
+                        let mut value = bpm;
+                        let drag = ui
+                            .add(
+                                egui::DragValue::new(&mut value)
+                                    .speed(0.5)
+                                    .range(sequencer::BPM_MIN..=sequencer::BPM_MAX)
+                                    .max_decimals(1)
+                                    .suffix(" BPM"),
+                            )
+                            .on_hover_text(
+                                "Темп 20–300 BPM; при запущенном цикле изменение пересобирает такт",
+                            );
+                        if drag.changed() {
+                            edited_bpm = Some(value);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let gap = 4.0;
+                    let width = ((ui.available_width() - gap * (STEP_COUNT as f32 - 1.0))
+                        / STEP_COUNT as f32)
+                        .clamp(22.0, 40.0);
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for index in 0..STEP_COUNT {
+                        let on = self.sequencer.is_enabled(index);
+                        let is_current = active && current == Some(index);
+                        let (fg, fill) = if on { (BG, MINT) } else { (MUTED, BUTTON_OFF) };
+                        let stroke = if is_current {
+                            egui::Stroke::new(2.0, ACCENT)
+                        } else {
+                            egui::Stroke::NONE
+                        };
+                        let button = Button::new(
+                            RichText::new(format!("{}", index + 1)).size(13.).color(fg),
+                        )
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(4)
+                        .min_size(vec2(width, 34.));
+                        let hint = format!(
+                            "Шаг {}: {} — нажмите, чтобы {}",
+                            index + 1,
+                            if on {
+                                "включён"
+                            } else {
+                                "выключен"
+                            },
+                            if on {
+                                "выключить"
+                            } else {
+                                "включить"
+                            }
+                        );
+                        if ui.add(button).on_hover_text(hint).clicked() {
+                            toggled = Some(index);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let status = match (active, current) {
+                        (true, Some(step)) => {
+                            RichText::new(format!("Играет · шаг {} из {STEP_COUNT}", step + 1))
+                                .size(13.)
+                                .color(MINT)
+                        }
+                        (true, None) => RichText::new("Цикл запускается…").size(13.).color(MUTED),
+                        (false, _) => RichText::new(format!(
+                            "Остановлен · включено шагов: {}",
+                            enabled.iter().filter(|&&on| on).count()
+                        ))
+                        .size(13.)
+                        .color(MUTED),
+                    };
+                    ui.label(status);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let step_ms = 60_000.0 / bpm.max(1.0) / 4.0;
+                        ui.label(
+                            RichText::new(format!("{step_ms:.0} мс/шаг · 16 шагов = такт"))
+                                .size(12.)
+                                .color(MUTED),
+                        );
+                    });
+                });
+            });
+
+        if let Some(index) = toggled {
+            self.toggle_step(index);
+        }
+        if let Some(bpm) = edited_bpm {
+            self.set_bpm(bpm);
+        }
+        if start_clicked {
+            self.start_loop();
+        }
+        if stop_clicked {
+            self.stop_loop();
+        }
+    }
+
     fn show(&mut self, ui: &mut Ui) {
         if self.loading.is_none()
             && let Some(path) =
@@ -263,7 +477,12 @@ impl Sampler {
             self.load(Some(path));
         }
         let position = self.engine.as_ref().map_or(0, AudioEngine::position);
-        let wait = if position > 0 || self.loading.is_some() {
+        let loop_position = self.engine.as_ref().and_then(AudioEngine::loop_position);
+        let sample_rate = self
+            .engine
+            .as_ref()
+            .map_or(48_000, AudioEngine::sample_rate);
+        let wait = if position > 0 || loop_position.is_some() || self.loading.is_some() {
             16
         } else {
             80
@@ -287,9 +506,15 @@ impl Sampler {
                     &name
                 };
                 ui.add(egui::Label::new(RichText::new(title).size(20.).color(INK)).truncate());
-                waveform::draw(ui, self.wave.as_ref(), position);
+                // Reserve vertical room for the ordinary controls, the loop
+                // panel and the hint; the waveform takes the remaining height.
+                let wave_height = (ui.available_height() - 262.0).max(84.0);
+                waveform::draw(ui, self.wave.as_ref(), position, wave_height);
                 ui.add_space(6.);
-                self.controls(ui, position > 0);
+                self.controls(ui, position > 0 || loop_position.is_some());
+                ui.add_space(8.);
+                self.sequence_panel(ui, loop_position, sample_rate);
+                ui.add_space(6.);
                 let hint = if let Some(message) = &self.error {
                     RichText::new(message).color(Color32::LIGHT_RED)
                 } else {

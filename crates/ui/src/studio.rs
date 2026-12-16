@@ -61,8 +61,14 @@ impl Studio {
         match command {
             Command::Status => {
                 return Ok(json!({
-                    "audio": engine.map(|e| json!({"rate":e.sample_rate(), "channels":e.channels(),
-                        "position":e.position(), "playing":e.position()>0, "xruns":e.xruns()})),
+                    "audio": engine.map(|e| {
+                        let loop_position = e.loop_position();
+                        json!({"rate":e.sample_rate(), "channels":e.channels(),
+                            "position":e.position(),
+                            "playing":e.position()>0 || loop_position.is_some(),
+                            "loop_position":loop_position, "looping":loop_position.is_some(),
+                            "xruns":e.xruns()})
+                    }),
                     "loading": s.loading.is_some(), "error":s.error,
                     "clip":s.wave.as_ref().map(|_| s.source.as_ref().and_then(|p| p.file_name())
                         .and_then(|n| n.to_str()).unwrap_or("Orbit.wav")),
@@ -95,6 +101,9 @@ impl Studio {
                     out.trigger()?;
                 } else {
                     out.stop()?;
+                    // Global Stop (MCP/CLI) also stops the loop in the engine;
+                    // mirror that in the sequencer state shown by the window.
+                    s.sequencer.stop_without_command();
                 }
             }
             Command::Check => self.flash.submit(None, false)?,
@@ -108,13 +117,14 @@ impl Studio {
         self.sampler.poll();
         if let Some(path) = self.flash.poll() {
             self.refresh();
-            // Never interrupt a playing or currently loading clip for an AI result.
+            // Never interrupt a playing or currently loading clip for an AI
+            // result. A locally active loop matters while its start command is
+            // still waiting for the first callback to publish `loop_position`.
             if self.sampler.loading.is_none()
-                && self
-                    .sampler
-                    .engine
-                    .as_ref()
-                    .is_some_and(|e| !e.failed() && e.position() == 0)
+                && !self.sampler.sequencer.is_active()
+                && self.sampler.engine.as_ref().is_some_and(|e| {
+                    !e.failed() && e.position() == 0 && e.loop_position().is_none()
+                })
             {
                 self.sampler.load(Some(path));
             } else {

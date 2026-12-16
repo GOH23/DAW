@@ -25,8 +25,8 @@ impl Waveform {
     }
 }
 
-pub fn draw(ui: &mut Ui, wave: Option<&Waveform>, position: usize) {
-    let size = vec2(ui.available_width(), (ui.available_height() - 92.).max(96.));
+pub fn draw(ui: &mut Ui, wave: Option<&Waveform>, position: usize, height: f32) {
+    let size = vec2(ui.available_width(), height.max(96.));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 8, Color32::from_rgb(14, 17, 24));

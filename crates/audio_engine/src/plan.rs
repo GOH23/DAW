@@ -58,6 +58,7 @@ impl Clone for ScheduledEvent {
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     events: Vec<ScheduledEvent>,
+    frames: u64,
 }
 
 impl Plan {
@@ -81,7 +82,9 @@ impl Plan {
     /// - a converted frame is non-finite or lies outside `0..2^64`, including
     ///   values that round up to `2^64`;
     /// - a note's rounded `NoteOn` and `NoteOff` frames are equal, which would
-    ///   make it inaudible (zero duration after rounding).
+    ///   make it inaudible (zero duration after rounding);
+    /// - the pattern end (the bar length used for looping) is non-finite,
+    ///   outside the `u64` frame range, or rounds to zero frames.
     pub fn compile(pattern: &Pattern, bpm: f64, sample_rate: u32) -> Result<Self> {
         ensure!(
             bpm.is_finite() && bpm > 0.0,
@@ -121,12 +124,23 @@ impl Plan {
             );
         }
 
+        // Bar length in frames, converted with the same absolute formula as
+        // every event. Looping transports wrap at this period; every valid
+        // event frame is at or before it (NoteOn strictly before it).
+        let frames =
+            frames_for_tick(pattern.length, bpm, sample_rate).context("pattern end frame")?;
+        ensure!(
+            frames > 0,
+            "pattern length {} at {bpm} BPM and {sample_rate} Hz is shorter than one output frame",
+            pattern.length
+        );
+
         // `sort_by_key` is stable, so equal (frame, kind) events keep the order
         // in which `midi_events` emitted them. `is_note_on` is false for
         // NoteOff, placing note-offs first at a shared frame.
         events.sort_by_key(|scheduled| (scheduled.frame, is_note_on(&scheduled.event)));
 
-        Ok(Self { events })
+        Ok(Self { events, frames })
     }
 
     /// Full schedule in playback order, with absolute frames.
@@ -134,6 +148,18 @@ impl Plan {
     /// The slice is immutable and owned by the plan; this call never allocates.
     pub fn events(&self) -> &[ScheduledEvent] {
         &self.events
+    }
+
+    /// Bar length in frames: the pattern end tick converted with the same
+    /// absolute formula as the events.
+    ///
+    /// Looping playback wraps at this period. A compiled plan always has a
+    /// positive length; every `NoteOn` frame lies strictly before it and every
+    /// event frame lies at or before it (`NoteOff` events of notes ending at the
+    /// pattern end share the bar boundary). Only a default/empty `Plan` that
+    /// never went through [`Plan::compile`] has zero frames.
+    pub fn frames(&self) -> u64 {
+        self.frames
     }
 }
 
@@ -580,6 +606,75 @@ mod tests {
         assert!(
             error_mentions(&err, "zero duration after rounding"),
             "under half frame: {err:#}"
+        );
+    }
+
+    #[test]
+    fn frames_is_the_pattern_end_frame_and_bounds_all_events() {
+        // A 4/4 bar of 3840 ticks at 120 BPM / 48 kHz lasts 96 000 frames.
+        // The sixteen 1/16 notes are 240 ticks each; steps 1, 5, 9, 13 start at
+        // frames 0, 24 000, 48 000, 72 000 and release 6 000 frames later.
+        let pattern = pattern(
+            4 * PPQ,
+            (0..16)
+                .step_by(4)
+                .map(|step| note(1, step * (PPQ / 4), PPQ / 4, 60, 100))
+                .collect(),
+        );
+        let plan = Plan::compile(&pattern, 120.0, 48_000).unwrap();
+        assert_eq!(plan.frames(), 96_000);
+        let expected = vec![
+            on(0, 0, 1, 60, 100),
+            off(6_000, PPQ / 4, 1, 60),
+            on(24_000, 4 * (PPQ / 4), 1, 60, 100),
+            off(30_000, 5 * (PPQ / 4), 1, 60),
+            on(48_000, 8 * (PPQ / 4), 1, 60, 100),
+            off(54_000, 9 * (PPQ / 4), 1, 60),
+            on(72_000, 12 * (PPQ / 4), 1, 60, 100),
+            off(78_000, 13 * (PPQ / 4), 1, 60),
+        ];
+        assert_eq!(plan.events(), expected.as_slice());
+        assert!(
+            plan.events()
+                .iter()
+                .all(|event| event.frame <= plan.frames())
+        );
+        assert!(
+            plan.events()
+                .iter()
+                .filter(|event| is_note_on(&event.event))
+                .all(|event| event.frame < plan.frames())
+        );
+    }
+
+    #[test]
+    fn frames_matches_the_final_note_off_and_rejects_unusable_bar_lengths() {
+        // Adjacent quarter notes fill the bar; the final NoteOff sits exactly
+        // at the pattern end (48 000 frames), on the loop seam.
+        let quarters = pattern(
+            2 * PPQ,
+            vec![note(1, 0, PPQ, 60, 100), note(1, PPQ, PPQ, 60, 100)],
+        );
+        let plan = Plan::compile(&quarters, 120.0, 48_000).unwrap();
+        assert_eq!(plan.frames(), 48_000);
+        assert_eq!(plan.events().last().unwrap().frame, plan.frames());
+
+        // An empty pattern still needs its bar length to fit the frame range;
+        // the same pattern used to compile before bar lengths were tracked.
+        let far = pattern(1_000_000_000_000_000_000, Vec::new());
+        let err = Plan::compile(&far, 120.0, 48_000).unwrap_err();
+        assert!(
+            error_mentions(&err, "outside the u64 frame range"),
+            "far pattern end: {err:#}"
+        );
+
+        // A finite positive pattern length that rounds to zero frames cannot
+        // form a loop period (or even one output frame).
+        let nothing = pattern(1, Vec::new());
+        let err = Plan::compile(&nothing, 1_000_000_000.0, 48_000).unwrap_err();
+        assert!(
+            error_mentions(&err, "shorter than one output frame"),
+            "zero-frame bar: {err:#}"
         );
     }
 }
