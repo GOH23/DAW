@@ -3,17 +3,37 @@ use crate::rack::session::{Session, publish, temporary};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    io::BufWriter,
+    io::{BufWriter, Read, Seek},
     path::Path,
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use studio_control::OutputKind;
+
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+impl Cancel {
+    pub fn request(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(!self.cancelled(), "Экспорт отменён");
+        Ok(())
+    }
+}
 
 fn wav(
     session: &Session,
     song: bool,
     lane: Option<usize>,
     file: &mut std::fs::File,
+    stop: &Cancel,
 ) -> Result<Value> {
     let (rack, plan) = session.plan(song, lane)?;
     let frames = plan.frames();
@@ -31,6 +51,7 @@ fn wav(
     let mut limited = 0u64;
     let mut power = 0f64;
     audio_engine::bounce(rack, plan, |pcm| {
+        stop.check()?;
         for &v in pcm {
             peak = peak.max(v.abs());
             limited += u64::from(v.abs() >= 0.9999);
@@ -45,7 +66,7 @@ fn wav(
         "rms_dbfs":10.*(power/(2.*frames as f64)).max(1e-12).log10(),"near_limit_samples":limited}),
     )
 }
-fn encode(kind: OutputKind, input: &Path, out: &Path, rate: u32) -> Result<()> {
+fn encode(kind: OutputKind, input: &Path, out: &Path, rate: u32, stop: &Cancel) -> Result<()> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-loglevel", "error", "-y", "-i"])
         .arg(input);
@@ -70,17 +91,31 @@ fn encode(kind: OutputKind, input: &Path, out: &Path, rate: u32) -> Result<()> {
         }
         _ => anyhow::bail!("Неизвестный формат"),
     }
-    let status = cmd
+    stop.check()?;
+    let mut log = tempfile::tempfile()?;
+    let mut child = cmd
         .arg(out)
         .stdin(Stdio::null())
-        .output()
+        .stderr(log.try_clone()?)
+        .spawn()
         .context("Установите FFmpeg для этого формата")?;
-    ensure!(
-        status.status.success(),
-        "Ошибка FFmpeg · {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    Ok(())
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                log.rewind()?;
+                let mut err = vec![];
+                log.take(2048).read_to_end(&mut err)?;
+                anyhow::bail!("Ошибка FFmpeg · {}", String::from_utf8_lossy(&err));
+            }
+            return Ok(());
+        }
+        if stop.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Экспорт отменён");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
 }
 pub fn run(
     session: &Session,
@@ -88,6 +123,16 @@ pub fn run(
     format: OutputKind,
     song: bool,
     replace: bool,
+) -> Result<Value> {
+    render(session, path, format, song, replace, &Cancel::default())
+}
+pub fn render(
+    session: &Session,
+    path: &Path,
+    format: OutputKind,
+    song: bool,
+    replace: bool,
+    stop: &Cancel,
 ) -> Result<Value> {
     use OutputKind::*;
     ensure!(replace || !path.exists(), "Файл уже существует");
@@ -107,22 +152,24 @@ pub fn run(
             for i in session.lanes() {
                 let name = format!("Track-{:02}.wav", i + 1);
                 let mut file = std::fs::File::create_new(temp.path().join(&name))?;
-                let report = wav(session, true, Some(i), &mut file)?;
+                let report = wav(session, true, Some(i), &mut file, stop)?;
                 file.sync_all()?;
                 files.push(json!({"name":name,"mix":report}));
             }
             ensure!(!files.is_empty(), "В Playlist нет активных дорожек");
+            stop.check()?;
             std::fs::rename(temp.path(), path)?;
             Ok(json!({"stems":files}))
         }
         _ => {
             let mut tmp = temporary(path)?;
-            let mix = wav(session, song, None, tmp.as_file_mut())?;
+            let mix = wav(session, song, None, tmp.as_file_mut(), stop)?;
             if format != Wav {
                 let target = temporary(path)?;
-                encode(format, tmp.path(), target.path(), session.rate())?;
+                encode(format, tmp.path(), target.path(), session.rate(), stop)?;
                 tmp = target;
             }
+            stop.check()?;
             publish(tmp, path, replace)?;
             Ok(json!({"mix":mix,"format":format}))
         }

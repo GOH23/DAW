@@ -30,6 +30,23 @@ fn compact(s: &str) -> String {
 }
 pub fn describe(command: &Command) -> (&'static str, String) {
     match command {
+        Command::Notes(r) => (
+            "Piano Roll",
+            if r.notes.is_empty() {
+                "Чтение".into()
+            } else {
+                format!(
+                    "{} · канал {} · {} нот",
+                    if r.replace {
+                        "Замена"
+                    } else {
+                        "Добавление"
+                    },
+                    r.channel.unwrap_or_default(),
+                    r.notes.len()
+                )
+            },
+        ),
         Command::Sync(req) => ("Вокал и бит", req.clip.clone()),
         Command::Project(req) => ("Проект", format!("{:?}", req.action)),
         Command::Status => ("Состояние студии", String::new()),
@@ -73,7 +90,26 @@ pub fn describe(command: &Command) -> (&'static str, String) {
             if let Some(pan) = r.pan {
                 fields.push(format!("PAN {pan:+.2}"));
             }
-            for (name, value) in [("MUTE", r.mute), ("SOLO", r.solo)] {
+            for (name, value) in [
+                ("НЧ", r.bass_db),
+                ("ВЧ", r.treble_db),
+                ("Comp", r.compressor),
+                ("Delay", r.delay),
+                ("Room", r.room),
+            ] {
+                if let Some(v) = value {
+                    fields.push(format!("{name} {v:.2}"));
+                }
+            }
+            if let Some(v) = r.sidechain {
+                fields.push(format!("Sidechain {v}"));
+            }
+            for (name, value) in [
+                ("MUTE", r.mute),
+                ("SOLO", r.solo),
+                ("Limiter", r.limiter),
+                ("Bypass", r.bypass),
+            ] {
                 if let Some(v) = value {
                     fields.push(format!("{name} {}", if v { "вкл" } else { "выкл" }));
                 }
@@ -101,6 +137,8 @@ pub fn describe(command: &Command) -> (&'static str, String) {
             "Обработка WAV",
             format!("{} · {}", crate::lab::label(r.mode), r.clip),
         ),
+        Command::Enqueue(r) => ("Очередь", format!("{:?}", r.kind)),
+        Command::Dequeue(t) => ("Снять из очереди", format!("#{}", t.ticket)),
         Command::Create(r) => {
             let what = match r.kind {
                 Kind::Music => "Музыка",

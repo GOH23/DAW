@@ -28,6 +28,35 @@ impl State {
 
     fn patch(&mut self, edit: &MixEdit) -> Result<(), String> {
         let id = InsertId(u64::from(edit.insert));
+        let fx = self
+            .mixer
+            .effects
+            .get_mut(edit.insert as usize)
+            .ok_or("Недопустимый канал")?;
+        if let Some(value) = edit.bass_db {
+            fx.bass_db = value;
+        }
+        if let Some(value) = edit.treble_db {
+            fx.treble_db = value;
+        }
+        if let Some(value) = edit.compressor {
+            fx.compressor = value;
+        }
+        if let Some(value) = edit.delay {
+            fx.delay = value;
+        }
+        if let Some(value) = edit.room {
+            fx.room = value;
+        }
+        if let Some(value) = edit.limiter {
+            fx.limiter = value;
+        }
+        if let Some(value) = edit.bypass {
+            fx.bypass = value;
+        }
+        if let Some(value) = edit.sidechain {
+            fx.sidechain = value;
+        }
         if id == MASTER {
             if edit.solo.is_some() || edit.pan.is_some() {
                 return Err("Pan и Solo доступны на Insert 1–4".into());

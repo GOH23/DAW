@@ -424,7 +424,7 @@ impl Sampler {
             }
             let clip = self.current_clip.clone().ok_or("Сначала откройте WAV")?;
             let length = scale.clock.clip_ticks(start, &clip, 0);
-            let name = wav_label(self.source.as_deref());
+            let name = self.clip_name();
             let wave = self.wave.clone().ok_or("Сначала откройте WAV")?;
             let asset = self.rack.keep_audio(name, wave, clip);
             (

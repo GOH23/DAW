@@ -29,6 +29,8 @@ pub struct Files {
     pub opening: bool,
     id: u64,
     pub status: Value,
+    job_status: Value,
+    cancel: Option<export::Cancel>,
     next_auto: Instant,
     pub closing: bool,
     pub recorder: Option<Recorder>,
@@ -47,6 +49,8 @@ impl Default for Files {
             pending: None,
             opening: false,
             id: 0,
+            job_status: Value::Null,
+            cancel: None,
             status: json!({"state":"idle","id":0}),
             next_auto: Instant::now() + Duration::from_secs(30),
             closing: false,
@@ -84,7 +88,7 @@ impl Sampler {
         if let Some(e) = self.engine.as_mut().filter(|e| !e.failed()) {
             e.stop()?;
             e.set_rack(rack.engine_rack()?)?;
-            if let Some((clip, _)) = &preview {
+            if let Some((_, clip, _)) = &preview {
                 e.install(clip.clone())?;
             }
         }
@@ -93,7 +97,8 @@ impl Sampler {
         self.starter = false;
         self.loading = None;
         self.source = None;
-        (self.current_clip, self.wave) = preview.unzip();
+        self.embedded_name = preview.as_ref().map(|x| x.0.clone());
+        (self.current_clip, self.wave) = preview.map(|(_, c, w)| (c, w)).unzip();
         self.desk = Default::default();
         self.timeline = Default::default();
         self.editor_tab = EditorTab::Playlist;
@@ -109,7 +114,7 @@ impl Files {
     ) -> Result<Value> {
         ensure!(self.pending.is_none(), "Дождитесь работы с проектом");
         self.id += 1;
-        self.status = json!({"id":self.id,"action":action,"state":"running"});
+        self.job_status = json!({"id":self.id,"action":action,"state":"running"});
         self.message = format!("{action}…");
         self.error = false;
         let (tx, rx) = oneshot::channel();
@@ -134,10 +139,17 @@ impl Files {
             req.action.extension(),
         )?;
         let snap = s.rack.session();
-        self.start("Копия MCP", move || {
-            let report = export::run(&snap, &path, req.action, !req.pattern, false)?;
+        let stop = export::Cancel::default();
+        let token = stop.clone();
+        let ticket = self.start("Копия MCP", move || {
+            let report = export::render(&snap, &path, req.action, !req.pattern, false, &token)?;
             Ok(Finished::Output(report, path))
-        })
+        })?;
+        if !save {
+            self.cancel = Some(stop);
+        }
+        self.status = self.job_status.clone();
+        Ok(ticket)
     }
     fn recovery_path(&mut self) -> Result<PathBuf> {
         if self.recovery.is_none() {
@@ -242,10 +254,13 @@ impl Files {
             );
             file
         };
+        let stop = export::Cancel::default();
+        let token = stop.clone();
         self.start("Экспорт", move || {
-            let report = export::run(&session, &path, kind, session.song(), true)?;
+            let report = export::render(&session, &path, kind, session.song(), true, &token)?;
             Ok(Finished::Output(report, path))
         })?;
+        self.cancel = Some(stop);
         Ok(())
     }
     fn finish(&mut self, s: &mut Sampler, result: Finished) -> Result<()> {
@@ -276,12 +291,12 @@ impl Files {
                 } else {
                     format!("Готово · {}", name(&path))
                 };
-                self.status["report"] = info;
+                self.job_status["report"] = info;
                 Some(path)
             }
         };
-        self.status["state"] = json!("complete");
-        self.status["file"] = json!(path.as_deref().map(name));
+        self.job_status["state"] = json!("complete");
+        self.job_status["file"] = json!(path.as_deref().map(name));
         self.last_output = path;
         Ok(())
     }
@@ -300,10 +315,19 @@ impl Files {
             if let Some(done) = done {
                 self.pending = None;
                 self.opening = false;
-                if let Err(e) = done.and_then(|out| self.finish(s, out)) {
-                    self.status["state"] = json!("error");
-                    self.status["error"] = json!("Проверьте проект, место на диске и кодек в DAW");
+                let cancelled = self.cancel.take().is_some_and(|c| c.cancelled());
+                if done.is_err() && cancelled {
+                    self.job_status["state"] = json!("cancelled");
+                    self.message = "Экспорт отменён".into();
+                } else if let Err(e) = done.and_then(|out| self.finish(s, out)) {
+                    self.job_status["state"] = json!("error");
+                    self.job_status["error"] =
+                        json!("Проверьте проект, место на диске и кодек в DAW");
                     self.fail(e);
+                }
+                // Background recovery and local saves must not displace a CLI ticket.
+                if self.job_status["id"] == self.status["id"] {
+                    self.status = self.job_status.clone();
                 }
             }
         }
@@ -372,12 +396,12 @@ impl Files {
                 if !ui.ctx().text_edit_focused() {
                     ui.input_mut(|i| {
                         for (mods, key, op) in [
-                            (egui::Modifiers::COMMAND, egui::Key::S, 0),
                             (
                                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                                 egui::Key::S,
                                 1,
                             ),
+                            (egui::Modifiers::COMMAND, egui::Key::S, 0),
                             (egui::Modifiers::COMMAND, egui::Key::O, 2),
                         ] {
                             if i.consume_key(mods, key) {
@@ -461,6 +485,14 @@ impl Files {
                 s.load(Some(path));
             }
             ui.separator();
+            // Keep REC stationary as an export completes under the pointer.
+            if let Some(stop) = &self.cancel
+                && ui
+                    .add_enabled(!stop.cancelled(), egui::Button::new("Отменить экспорт"))
+                    .clicked()
+            {
+                stop.request();
+            }
             let title = self
                 .path
                 .as_deref()

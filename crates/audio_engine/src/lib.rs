@@ -2,6 +2,7 @@
 //! Rack voice pool. Only the renderer runs in CPAL's data callback.
 #![forbid(unsafe_code)]
 
+mod fx;
 pub mod input;
 pub mod mixer;
 pub mod plan;
@@ -65,7 +66,7 @@ impl AudioEngine {
         );
 
         let status = Arc::new(Status::default());
-        let (control, renderer) = render::pair(status.clone());
+        let (control, renderer) = render::at_rate(status.clone(), config.sample_rate);
         let stream = match supported.sample_format() {
             SampleFormat::F32 => connect::<f32>,
             SampleFormat::F64 => connect::<f64>,
@@ -284,7 +285,13 @@ pub fn bounce(
 ) -> Result<()> {
     let mut left = plan.frames();
     ensure!(left > 0, "Нет материала для экспорта");
-    let (mut control, mut renderer) = render::pair(Arc::default());
+    let rate = plan
+        .song
+        .as_ref()
+        .map(|song| song.rate)
+        .or_else(|| rack.clips().next().map(|(_, c)| c.rate()))
+        .unwrap_or(48000);
+    let (mut control, mut renderer) = render::at_rate(Arc::default(), rate);
     control.send(Command::SetRack(rack))?;
     control.send(Command::StartLoop(plan))?;
     let mut pcm = [0f32; 8192];

@@ -1,5 +1,6 @@
 //! Offline PCM inspection and non-destructive edits. All time estimates use
 //! original file frames, never resampled or clipped playback buffers.
+mod pitch;
 pub mod sync;
 use crate::write_audio;
 use anyhow::{Context, Result, ensure};

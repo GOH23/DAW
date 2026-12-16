@@ -126,6 +126,7 @@ impl Studio {
         let s = &mut self.sampler;
         let engine = s.engine.as_ref().filter(|e| !e.failed());
         match command {
+            Command::Notes(req) => return crate::notes::dispatch(s, req),
             Command::Project(req) => {
                 placement::ready(s)?;
                 ensure!(!self.inserts.busy(), "Дождитесь загрузки клипа");
@@ -147,6 +148,18 @@ impl Studio {
             Command::Audio(req) => {
                 let path = placement::library_path(&self.library, &req.clip)?;
                 return self.lab.start(path, req, s.rack.bpm());
+            }
+            Command::Dequeue(t) => {
+                self.models.dequeue(t.ticket)?;
+                return Ok(json!({"cancelled":t.ticket}));
+            }
+            Command::Enqueue(req) => {
+                let input = req
+                    .clip
+                    .as_deref()
+                    .map(|n| placement::library_path(&self.library, n))
+                    .transpose()?;
+                return self.models.enqueue(&req, input, s.rack.bpm());
             }
             Command::Create(req) => {
                 let input = req
@@ -395,6 +408,8 @@ impl Studio {
                 } else {
                     self.remote = None;
                     self.inserts.revoke();
+                    self.models.revoke_queue();
+                    self.agents.stop();
                     self.activity.record("DAW", "Доступ отключён", "", false);
                     if self.auto_control {
                         self.remember_control(false)
@@ -569,7 +584,12 @@ impl Studio {
                 design::badge(ui, "НАБОР СТУДИИ");
                 let current = self.sampler.source.as_ref();
                 if "orbit.wav".contains(&query)
-                    && design::sound_row(ui, "Orbit.wav", current.is_none(), MINT)
+                    && design::sound_row(
+                        ui,
+                        "Orbit.wav",
+                        current.is_none() && self.sampler.clip_name() == "Orbit.wav",
+                        MINT,
+                    )
                 {
                     load = Some(None);
                 }

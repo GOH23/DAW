@@ -93,16 +93,19 @@ impl ChannelRack {
             .prospective_rack(None)
             .with_mix(Mix::compile(&self.project)?))
     }
-    pub fn preview(&self) -> Option<(Clip, Waveform)> {
-        let clip = self
+    pub fn preview(&self) -> Option<(String, Clip, Waveform)> {
+        let (name, clip) = self
             .rows
             .iter()
             .find(|r| Some(r.channel) == self.selected)
             .or(self.rows.first())
-            .map(|r| r.clip.clone())
-            .or_else(|| self.arrangement.assets.values().next().cloned())?;
+            .map(|r| (r.source.clone(), r.clip.clone()))
+            .or_else(|| {
+                self.asset(*self.arrangement.assets.keys().next()?)
+                    .map(|(n, c)| (n.to_owned(), c.clone()))
+            })?;
         let wave = Waveform::new(&clip, clip.rate());
-        Some((clip, wave))
+        Some((name, clip, wave))
     }
 }
 
@@ -436,6 +439,24 @@ mod tests {
             .unwrap();
         }
         r.session()
+    }
+    #[test]
+    fn cancelled_render_leaves_previous_wav_intact_and_removes_staging_files() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("mix.wav");
+        std::fs::write(&path, b"previous").unwrap();
+        let stop = export::Cancel::default();
+        stop.request();
+        let snap = session();
+        for (f, p) in [
+            (OutputKind::Wav, path.clone()),
+            (OutputKind::Stems, d.path().join("tracks")),
+        ] {
+            let error = export::render(&snap, &p, f, true, true, &stop).unwrap_err();
+            assert!(error.to_string().contains("отменён"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+            assert_eq!(d.path().read_dir().unwrap().count(), 1);
+        }
     }
     #[test]
     fn portable_project_roundtrip_keeps_mix_and_unordered_clips() {

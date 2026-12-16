@@ -40,7 +40,40 @@ impl Drop for Running {
     }
 }
 
+#[derive(Default)]
+struct Queue {
+    serial: u64,
+    waiting: std::collections::VecDeque<Queued>,
+    active: Option<(u64, bool)>,
+    recent: std::collections::VecDeque<serde_json::Value>,
+}
+struct Queued {
+    ticket: u64,
+    batch: Batch,
+    kind: Kind,
+    remote: bool,
+    prompt: String,
+}
+impl Queue {
+    fn record(&mut self, entry: serde_json::Value) {
+        self.recent.push_front(entry);
+        self.recent.truncate(12);
+    }
+    fn push(&mut self, batch: Batch, kind: Kind, remote: bool, prompt: String) -> Result<u64> {
+        ensure!(self.waiting.len() < 16, "Очередь заполнена");
+        self.serial += 1;
+        self.waiting.push_back(Queued {
+            ticket: self.serial,
+            batch,
+            kind,
+            remote,
+            prompt,
+        });
+        Ok(self.serial)
+    }
+}
 pub struct Models {
+    queue: Queue,
     model: Model,
     prompt: String,
     lyrics: String,
@@ -78,6 +111,7 @@ pub struct Models {
 impl Default for Models {
     fn default() -> Self {
         let mut panel = Self {
+            queue: Default::default(),
             model: MODELS[0],
             prompt: String::new(),
             lyrics: String::new(),
@@ -159,6 +193,8 @@ impl Models {
             .flat_map(|t| names(&t.output))
             .collect::<Vec<_>>();
         serde_json::json!({
+            "queue":{"pending":self.queue.waiting.iter().map(|w|serde_json::json!({"ticket":w.ticket,"kind":w.kind,"seed":w.batch.job.seed,"model":w.batch.job.id,"bpm":w.batch.job.bpm})).collect::<Vec<_>>(),
+                "active":self.queue.active.map(|x|x.0),"recent":self.queue.recent},
             "selected": self.model.id, "installed": self.installed,
             "audio_cpp": self.runtime, "state": state, "files": files,
             "abc": self.results.first().and_then(|t|t.output.abc.as_ref()),
@@ -187,6 +223,84 @@ impl Models {
             r.total,
             r.started.elapsed().as_secs()
         ))
+    }
+
+    pub fn enqueue(
+        &mut self,
+        req: &Create,
+        input: Option<PathBuf>,
+        bpm: f64,
+    ) -> Result<serde_json::Value> {
+        self.refresh();
+        let batch = Batch::plan(req, &self.installed, input, bpm, self.cpu)?;
+        let plan = batch.preview(&self.installed, self.runtime);
+        if req.dry_run {
+            return Ok(plan);
+        }
+        ensure!(
+            plan["missing_models"] == serde_json::json!([]) && plan["runtime_missing"] == false,
+            "Проверьте установку модели и audio.cpp"
+        );
+        let ticket = self.queue.push(
+            batch,
+            req.kind,
+            true,
+            req.prompt.clone().unwrap_or_default(),
+        )?;
+        Ok(serde_json::json!({"accepted":true,"ticket":ticket,"plan":plan}))
+    }
+    pub fn dequeue(&mut self, id: u64) -> Result<()> {
+        if self.queue.active.is_some_and(|(n, _)| n == id) {
+            return self.cancel_render();
+        }
+        let i = self
+            .queue
+            .waiting
+            .iter()
+            .position(|q| q.ticket == id)
+            .context("Задание уже завершено или не найдено")?;
+        self.queue.waiting.remove(i);
+        self.queue
+            .record(serde_json::json!({"ticket":id,"state":"cancelled"}));
+        Ok(())
+    }
+    pub fn revoke_queue(&mut self) {
+        if self.queue.active.is_some_and(|(_, remote)| remote) {
+            self.cancel_task();
+        }
+        let ids = self
+            .queue
+            .waiting
+            .iter()
+            .filter(|w| w.remote)
+            .map(|w| w.ticket)
+            .collect::<Vec<_>>();
+        for id in ids {
+            let _ = self.dequeue(id);
+        }
+    }
+    fn next_job(&mut self) -> Option<Result<String, String>> {
+        let Queued {
+            ticket,
+            batch,
+            kind,
+            remote,
+            prompt,
+        } = self.queue.waiting.pop_front()?;
+        match self.render_batch(batch, kind) {
+            Ok(id) => {
+                self.queue.active = Some((ticket, remote));
+                if let Some((job, _, _)) = &mut self.external {
+                    job.prompt = prompt;
+                }
+                Some(Ok(format!("Очередь #{ticket} · рендер {id}")))
+            }
+            Err(e) => {
+                self.queue
+                    .record(serde_json::json!({"ticket":ticket,"state":"error"}));
+                Some(Err(e.to_string()))
+            }
+        }
     }
 
     pub fn create(
@@ -327,6 +441,9 @@ impl Models {
     }
 
     pub fn poll(&mut self) -> Option<Result<String, String>> {
+        if self.running.is_none() {
+            return self.next_job();
+        }
         let r = self.running.as_mut()?;
         let result = match r.receiver.try_recv() {
             Ok(Event::Take(index, seed, output)) => {
@@ -352,9 +469,21 @@ impl Models {
             Err(mpsc::error::TryRecvError::Empty) => return None,
             Err(_) => Err(anyhow::anyhow!("Обработчик завершился без ответа")),
         };
+        let elapsed = r.started.elapsed().as_secs_f32();
         let installing = r.installing;
         self.cancelled = result.is_err() && r.cancel.load(Relaxed);
         self.running = None;
+        if let Some((ticket, _)) = self.queue.active.take() {
+            let status = self.status();
+            let state = if self.cancelled {
+                "cancelled"
+            } else if result.is_err() {
+                "error"
+            } else {
+                "complete"
+            };
+            self.queue.record(serde_json::json!({"ticket":ticket,"id":self.id,"state":state,"files":status["files"],"seconds":elapsed}));
+        }
         self.refresh();
         match result {
             Ok(()) if installing => Some(Ok(format!("{} · веса установлены", self.model.name))),
@@ -373,6 +502,48 @@ impl Models {
 
     pub fn show(&mut self, ui: &mut Ui, sampler: &mut Sampler) {
         let idle = self.running.is_none();
+        if self.queue.serial > 0 {
+            let mut drop_id = None;
+            ui.collapsing(
+                format!("Очередь  ·  ждут {}", self.queue.waiting.len()),
+                |ui| {
+                    if let Some((ticket, _)) = self.queue.active {
+                        ui.colored_label(MINT, format!("В работе #{ticket}"));
+                    }
+                    for item in &self.queue.waiting {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "#{}   {}   ·   {}",
+                                item.ticket, item.batch.job.id, item.batch.job.seed
+                            ));
+                            if ui.small_button("Снять").clicked() {
+                                drop_id = Some(item.ticket);
+                            }
+                        });
+                    }
+                    for entry in &self.queue.recent {
+                        ui.small(format!(
+                            "#{}   {}   ·   {:.1} с",
+                            entry["ticket"],
+                            entry["state"].as_str().unwrap_or(""),
+                            entry["seconds"].as_f64().unwrap_or(0.)
+                        ));
+                        if let Some(files) = entry["files"].as_array() {
+                            for file in files.iter().filter_map(|f| f.as_str()) {
+                                if ui.small_button(file).clicked()
+                                    && let Ok(dir) = studio_control::home()
+                                {
+                                    sampler.load(Some(dir.join("audio").join(file)));
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+            if let Some(id) = drop_id {
+                let _ = self.dequeue(id);
+            }
+        }
         let old = self.model;
         let old_task = self.task;
         ui.add_enabled_ui(idle, |ui| {
@@ -493,7 +664,7 @@ impl Models {
         }
         ui.separator();
         if let Some((job, count, isolate)) = &self.external {
-            ui.collapsing(format!("Запрос MCP / CLI  ·  #{}", self.id), |ui| {
+            ui.collapsing(format!("Задание  ·  #{}", self.id), |ui| {
                 if !job.prompt.is_empty() {
                     ui.label(&job.prompt);
                 }
@@ -557,8 +728,10 @@ impl Models {
             } else if ui.button("Отменить").clicked() {
                 r.cancel.store(true, Relaxed);
             }
-            self.show_results(ui, sampler);
-            return;
+            if r.installing {
+                self.show_results(ui, sampler);
+                return;
+            }
         }
         if m.separation() {
             ui.label("Исходный WAV");
@@ -794,7 +967,15 @@ impl Models {
         if ui
             .add_enabled(
                 ready && installed && validation.is_ok(),
-                button(label, ui.available_width(), true),
+                button(
+                    if idle && self.queue.waiting.is_empty() {
+                        label
+                    } else {
+                        "Добавить в очередь"
+                    },
+                    ui.available_width(),
+                    true,
+                ),
             )
             .on_disabled_hover_text(if !installed {
                 "Сначала загрузите веса".into()
@@ -807,7 +988,14 @@ impl Models {
             .clicked()
             && let Ok(batch) = validation
         {
-            self.start(Some(batch), None);
+            if idle && self.queue.waiting.is_empty() {
+                self.start(Some(batch), None);
+            } else if let Err(e) = self
+                .queue
+                .push(batch, self.task, false, self.prompt.clone())
+            {
+                sampler.error = Some(e.to_string());
+            }
         }
         if let Some(err) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, err);

@@ -247,6 +247,31 @@ pub struct Nudge {
 #[derive(Default, Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MixEdit {
+    /// Bass gain at 200 Hz, -12 to +12 dB.
+    #[arg(long, allow_negative_numbers = true)]
+    pub bass_db: Option<f32>,
+    /// Treble gain above 4 kHz, -12 to +12 dB.
+    #[arg(long, allow_negative_numbers = true)]
+    pub treble_db: Option<f32>,
+    /// Stereo compressor amount 0..1.
+    #[arg(long)]
+    pub compressor: Option<f32>,
+    /// 250 ms echo send 0..1.
+    #[arg(long)]
+    pub delay: Option<f32>,
+    /// Short room send 0..1.
+    #[arg(long)]
+    pub room: Option<f32>,
+    /// Link stereo peaks and limit near -1 dBFS.
+    #[arg(long)]
+    pub limiter: Option<bool>,
+    /// Bypass effects for this bus.
+    #[arg(long)]
+    pub bypass: Option<bool>,
+    /// Compressor detector from another Insert 1..4. Use 0 for self.
+    #[arg(long)]
+    pub sidechain: Option<u8>,
+
     /// 0 = Master, 1..4 = Inserts. Omitted fields keep their values.
     #[arg(value_parser=clap::value_parser!(u8).range(0..=4))]
     #[schemars(range(min = 0, max = 4))]
@@ -284,6 +309,12 @@ pub struct Page {
 #[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    /// Read or edit notes in the active pattern with an optimistic revision.
+    Notes(Notes),
+    /// Queue a job without replacing an active generation.
+    Enqueue(Create),
+    /// Cancel one waiting or running queue entry.
+    Dequeue(Ticket),
     /// Match vocal landmarks to beats or a second WAV.
     Sync(SyncVocal),
     /// Save a new snapshot or export to a fresh local output.
@@ -386,4 +417,60 @@ pub struct SyncVocal {
     #[arg(long)]
     #[serde(default)]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Ticket {
+    /// Ticket returned by daw_enqueue.
+    pub ticket: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PianoNote {
+    /// Tick in the bar, 0..3839.
+    pub start: u64,
+    /// Duration in ticks, must end by tick 3840.
+    pub length: u64,
+    /// MIDI key 0..127.
+    pub key: u8,
+    /// MIDI velocity 1..127.
+    pub velocity: u8,
+}
+
+impl std::str::FromStr for PianoNote {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let fields = s.split(',').map(str::trim).collect::<Vec<_>>();
+        let msg = || "Нужны четыре числа · начало,длина,нота,velocity".to_string();
+        let [start, length, key, velocity] = fields.as_slice() else {
+            return Err(msg());
+        };
+        Ok(Self {
+            start: start.parse().map_err(|_| msg())?,
+            length: length.parse().map_err(|_| msg())?,
+            key: key.parse().map_err(|_| msg())?,
+            velocity: velocity.parse().map_err(|_| msg())?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, clap::Args, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Notes {
+    /// Channel id in the active one-bar pattern. Defaults to selected for reading.
+    #[arg(long)]
+    pub channel: Option<u64>,
+    /// Required for edits. Use the exact revision returned by the latest read.
+    #[arg(long)]
+    pub revision: Option<String>,
+    /// Append one or more notes. CLI format --note start,length,key,velocity.
+    #[arg(long = "note")]
+    #[serde(default)]
+    pub notes: Vec<PianoNote>,
+    /// Replace all notes of this channel instead of appending. Requires explicit permission.
+    #[arg(long)]
+    #[serde(default)]
+    pub replace: bool,
 }

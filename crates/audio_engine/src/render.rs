@@ -146,7 +146,11 @@ pub(super) struct Renderer {
     mixer: MixerDsp,
 }
 
+#[cfg(test)]
 pub(super) fn pair(status: Arc<Status>) -> (Control, Renderer) {
+    at_rate(status, 48000)
+}
+pub(super) fn at_rate(status: Arc<Status>, rate: u32) -> (Control, Renderer) {
     let (tx, rx) = RingBuffer::new(COMMANDS);
     let (back, returned) = RingBuffer::new(RETURNED);
     let (back_plans, returned_plans) = RingBuffer::new(RETURNED);
@@ -178,7 +182,7 @@ pub(super) fn pair(status: Arc<Status>) -> (Control, Renderer) {
             rack: Rack::new(),
             voices: [None; MAX_VOICES],
             next_order: 0,
-            mixer: MixerDsp::new(),
+            mixer: MixerDsp::new(rate),
             pitch_steps: std::array::from_fn(|key| {
                 (2f64.powf((key as f64 - 60.) / 12.) * 4294967296.).round() as u64
             }),
@@ -406,6 +410,7 @@ impl Renderer {
                     self.voice_from_loop = false;
                 }
                 Command::Stop => {
+                    self.mixer.reset_fx();
                     self.fade_once(&mut faded);
                     self.cursor = None;
                     self.voice_from_loop = false;
@@ -459,6 +464,7 @@ impl Renderer {
                     }
                 }
                 Command::StopLoop => {
+                    self.mixer.reset_fx();
                     if self.voice_from_loop {
                         self.fade_once(&mut faded);
                         self.cursor = None;
@@ -469,6 +475,7 @@ impl Renderer {
                 }
                 Command::SetMix(mix) => self.update_mix(mix),
                 Command::SetRack(mut rack) => {
+                    self.mixer.reset_fx();
                     if let Some(mix) = rack.mix.take() {
                         self.update_mix(mix);
                     }

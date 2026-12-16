@@ -115,8 +115,23 @@ pub struct Insert {
     pub solo: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Effects {
+    pub bass_db: f32,
+    pub treble_db: f32,
+    pub compressor: f32,
+    pub sidechain: u8,
+    pub delay: f32,
+    pub room: f32,
+    pub limiter: bool,
+    pub bypass: bool,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Mixer {
+    #[serde(default)]
+    pub effects: [Effects; 5],
     pub inserts: BTreeMap<InsertId, Insert>,
     pub master_db: f32,
     pub master_muted: bool,
@@ -459,6 +474,7 @@ mod tests {
                 }],
             },
             mixer: Mixer {
+                effects: Default::default(),
                 inserts,
                 master_db: 0.,
                 master_muted: false,

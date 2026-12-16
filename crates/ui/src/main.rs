@@ -11,6 +11,7 @@ mod lab;
 mod mixer;
 mod model_cli;
 mod models;
+mod notes;
 mod piano_roll;
 mod placement;
 mod playlist;
@@ -161,6 +162,7 @@ struct Sampler {
     /// built from the same buffer); cleared on reconnect together with the
     /// rack so a clip at the old device rate can never become a row.
     current_clip: Option<Clip>,
+    embedded_name: Option<String>,
     source: Option<PathBuf>,
     wave: Option<Waveform>,
     loading: Option<Receiver<Result<Prepared, String>>>,
@@ -168,6 +170,12 @@ struct Sampler {
 }
 
 impl Sampler {
+    fn clip_name(&self) -> String {
+        self.embedded_name
+            .clone()
+            .unwrap_or_else(|| wav_label(self.source.as_deref()))
+    }
+
     fn connect(&mut self) {
         // Release the previous stream before opening the device. A failed
         // attempt must not discard the user's project or offline edits.
@@ -274,6 +282,7 @@ impl Sampler {
             self.error = Some(err.to_string());
             return;
         }
+        self.embedded_name = None;
         self.source = source;
         self.wave = Some(wave);
         self.current_clip = Some(clip.clone());
@@ -288,7 +297,7 @@ impl Sampler {
                 }
                 return;
             }
-            let label = wav_label(self.source.as_deref());
+            let label = self.clip_name();
             if let Err(err) = self.rack.add_default_channel(label, clip, &mut self.engine) {
                 self.error = Some(err);
             }
@@ -391,9 +400,9 @@ impl Sampler {
             self.error = Some("Семпл не загружен".into());
             return;
         };
-        let result =
-            self.rack
-                .add_channel(wav_label(self.source.as_deref()), clip, &mut self.engine);
+        let result = self
+            .rack
+            .add_channel(self.clip_name(), clip, &mut self.engine);
         self.error = result.err();
     }
 
@@ -619,7 +628,7 @@ impl Sampler {
                     let name = if self.loading.is_some() {
                         "Загрузка…".into()
                     } else {
-                        wav_label(self.source.as_deref())
+                        self.clip_name()
                     };
                     let h = if rack_tab {
                         (ui.available_height() * 0.22).clamp(109., 208.)

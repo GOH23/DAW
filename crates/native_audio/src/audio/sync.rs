@@ -1,6 +1,7 @@
 //! Non-destructive vocal timing edits. All offsets are shared by both channels.
 //! Landmark neighbourhoods use original samples. Between them we overlap
 //! short waveform-matched grains instead of changing the playback rate.
+pub use super::pitch::PitchNote;
 use super::{Audio, Report, peak, write_audio};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -38,6 +39,7 @@ pub struct Point {
 pub struct Outcome {
     pub file: Option<PathBuf>,
     pub points: Vec<Point>,
+    pub notes: Vec<PitchNote>,
     pub detected: usize,
     pub before: Report,
     pub after: Option<Report>,
@@ -101,10 +103,25 @@ fn tempo(drum: &[usize], rate: u32) -> Option<f64> {
     (bins[best] >= 2.).then_some(best as f64)
 }
 type Pair = (usize, usize);
+#[derive(Clone, Copy, Default)]
+struct Origin {
+    vocal_ticks: f64,
+    drums_ticks: Option<f64>,
+}
+
+#[cfg(test)]
 fn anchors(
     a: &Audio,
     reference: Option<&Audio>,
     s: &Settings,
+) -> Result<(Vec<Pair>, usize, Option<f64>)> {
+    placed_anchors(a, reference, s, Origin::default())
+}
+fn placed_anchors(
+    a: &Audio,
+    reference: Option<&Audio>,
+    s: &Settings,
+    origin: Origin,
 ) -> Result<(Vec<Pair>, usize, Option<f64>)> {
     ensure!(
         (20.0..=300.).contains(&s.bpm)
@@ -122,7 +139,13 @@ fn anchors(
         "Выберите ручные точки или дорожку ритма"
     );
     let hits = reference.map(|r| attacks(r, true)).unwrap_or_default();
-    let estimate = reference.and_then(|r| tempo(&hits, r.rate));
+    let estimate = reference.and_then(|r| tempo(&hits, r.rate)).map(|raw| {
+        // Resolve half/double time only with a close project-tempo match.
+        [raw * 2., raw / 2.]
+            .into_iter()
+            .find(|b| (b / s.bpm - 1.).abs() < 0.025)
+            .unwrap_or(raw)
+    });
     let mut candidates = vec![];
     let detected;
     if manual {
@@ -151,7 +174,10 @@ fn anchors(
         let grid = per_tick * s.grid as f64;
         for x in onsets {
             let target = if let Some(r) = reference {
-                let at = (x as f64 * r.rate as f64 / a.rate as f64).round() as usize;
+                let delta = origin
+                    .drums_ticks
+                    .map_or(0., |drums| (drums - origin.vocal_ticks) * per_tick);
+                let at = ((x as f64 - delta) * r.rate as f64 / a.rate as f64).round() as usize;
                 let k = hits.partition_point(|h| *h < at);
                 let Some(t) = hits[k.saturating_sub(1)..(k + 1).min(hits.len())]
                     .iter()
@@ -159,9 +185,18 @@ fn anchors(
                 else {
                     continue;
                 };
-                (*t as f64 * a.rate as f64 / r.rate as f64).round() as usize
+                let local = (*t as f64 * a.rate as f64 / r.rate as f64 + delta).round();
+                if local < 0. {
+                    continue;
+                }
+                local as usize
             } else {
-                ((x as f64 / grid).round() * grid).round() as usize
+                let phase = origin.vocal_ticks.rem_euclid(s.grid as f64) * per_tick;
+                let local = (((x as f64 + phase) / grid).round() * grid - phase).round();
+                if local < 0. {
+                    continue;
+                }
+                local as usize
             };
             if target < n && target.abs_diff(x) as f64 <= scale * s.window_ms {
                 candidates.push((x, target));
@@ -308,12 +343,67 @@ fn warp(a: &Audio, points: &[Pair]) -> Vec<f32> {
     }
     pcm
 }
+pub enum Source<'a> {
+    File(&'a Path),
+    Stereo {
+        frames: &'a [[f32; 2]],
+        rate: u32,
+        start: u64,
+        offset_frames: u64,
+    },
+}
+
+impl Source<'_> {
+    fn read(self, bpm: f64) -> Result<(Audio, Option<f64>)> {
+        match self {
+            Self::File(p) => Ok((Audio::read(p)?, None)),
+            Self::Stereo {
+                frames,
+                rate,
+                start,
+                offset_frames,
+            } => {
+                ensure!(
+                    (8000..=384000).contains(&rate)
+                        && frames.len() <= super::MAX_FRAMES
+                        && offset_frames < (frames.len() as u64)
+                        && frames.iter().flatten().all(|v| v.is_finite()),
+                    "Некорректный звук Playlist"
+                );
+                let origin = start as f64 - offset_frames as f64 * bpm * 16. / rate as f64;
+                Ok((
+                    Audio {
+                        rate,
+                        channels: 2,
+                        pcm: frames.as_flattened().to_vec(),
+                    },
+                    Some(origin),
+                ))
+            }
+        }
+    }
+}
+
 pub fn run(home: &Path, input: &Path, reference: Option<&Path>, s: &Settings) -> Result<Outcome> {
-    let mut a = Audio::read(input)?;
+    run_sources(home, Source::File(input), reference.map(Source::File), s)
+}
+pub fn run_sources(
+    home: &Path,
+    input: Source<'_>,
+    reference: Option<Source<'_>>,
+    s: &Settings,
+) -> Result<Outcome> {
+    let (mut a, vocal) = input.read(s.bpm)?;
     let before = a.report();
     ensure!(before.onset_ms.is_some(), "Вокал почти не слышен");
-    let rhythm = reference.map(Audio::read).transpose()?;
-    let (pairs, detected, estimated_bpm) = anchors(&a, rhythm.as_ref(), s)?;
+    let rhythm = reference.map(|r| r.read(s.bpm)).transpose()?;
+    let origin = Origin {
+        vocal_ticks: vocal.unwrap_or_default(),
+        drums_ticks: vocal.and_then(|_| rhythm.as_ref()?.1),
+    };
+    let has_reference = rhythm.is_some();
+    let (pairs, detected, estimated_bpm) =
+        placed_anchors(&a, rhythm.as_ref().map(|(r, _)| r), s, origin)?;
     drop(rhythm);
     let ms = |i: usize| (i as f64 * 100_000. / a.rate as f64).round() / 100.;
     let points = pairs
@@ -327,12 +417,13 @@ pub fn run(home: &Path, input: &Path, reference: Option<&Path>, s: &Settings) ->
         .collect();
     let mut out = Outcome {
         file: None,
+        notes: vec![],
         points,
         detected,
         before,
         after: None,
         bpm: s.bpm,
-        reference: reference.is_some(),
+        reference: has_reference,
         dry_run: s.dry_run,
         estimated_bpm,
     };
@@ -359,6 +450,7 @@ pub fn run(home: &Path, input: &Path, reference: Option<&Path>, s: &Settings) ->
         out.file = Some(path);
         out.after = Some(report);
     }
+    out.notes = super::pitch::detect(&a, s.bpm);
     Ok(out)
 }
 
@@ -379,6 +471,24 @@ mod tests {
             pcm,
             channels: 2,
             rate: rate as u32,
+        }
+    }
+    #[test]
+    fn playlist_grid_and_drum_reference_compensate_different_clip_origins() {
+        let a = pulses(48000, &[410, 870]);
+        let drums = pulses(44100, &[250, 750]);
+        let settings = Settings {
+            strength: 1.,
+            ..Default::default()
+        };
+        // Vocal starts 125 ms after the grid. Drums start 250 ms after it.
+        let origin = Origin {
+            vocal_ticks: 240.,
+            drums_ticks: Some(480.),
+        };
+        for r in [None, Some(&drums)] {
+            let (pairs, _, _) = placed_anchors(&a, r, &settings, origin).unwrap();
+            assert_eq!(pairs, vec![(19680, 18000), (41760, 42000)]);
         }
     }
     #[test]

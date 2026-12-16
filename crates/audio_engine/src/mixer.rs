@@ -1,5 +1,6 @@
 //! Control-thread compilation, then bounded stereo routing and smoothing in CPAL.
 use crate::MAX_RACK_CHANNELS;
+use crate::fx::{Patch, Processor};
 use anyhow::{Result, ensure};
 use project_model::{ChannelId, Project};
 
@@ -14,6 +15,7 @@ type Frame = [f32; 2];
 /// is downstream of all five sums and the sampler's audition input.
 #[derive(Clone, Copy, Debug)]
 pub struct Mix {
+    fx: [Patch; BUSES],
     ids: [ChannelId; MAX_RACK_CHANNELS],
     len: usize,
     routes: [u8; MAX_RACK_CHANNELS],
@@ -24,6 +26,7 @@ pub struct Mix {
 impl Default for Mix {
     fn default() -> Self {
         Self {
+            fx: Default::default(),
             ids: [ChannelId(0); MAX_RACK_CHANNELS],
             len: 0,
             routes: [0; MAX_RACK_CHANNELS],
@@ -54,6 +57,9 @@ impl Mix {
             mix.len <= MAX_RACK_CHANNELS,
             "Слишком много каналов в микшере"
         );
+        for (i, fx) in mixer.effects.iter().enumerate() {
+            mix.fx[i] = Patch::compile(*fx, i)?;
+        }
         let solo = mixer.inserts.values().any(|b| b.solo);
         if solo {
             mix.gains[0] = [0.; 2];
@@ -102,6 +108,7 @@ impl Buses {
 
 #[derive(Default)]
 pub(crate) struct MixerDsp {
+    effects: [Processor; BUSES],
     target: Mix,
     gains: [Frame; BUSES],
     master: f32,
@@ -111,8 +118,16 @@ pub(crate) struct MixerDsp {
 }
 
 impl MixerDsp {
-    pub fn new() -> Self {
-        let mut dsp = Self::default();
+    pub fn reset_fx(&mut self) {
+        for p in &mut self.effects {
+            p.clear();
+        }
+    }
+    pub fn new(rate: u32) -> Self {
+        let mut dsp = Self {
+            effects: std::array::from_fn(|_| Processor::new(rate)),
+            ..Default::default()
+        };
         dsp.set(Mix::default(), true);
         dsp
     }
@@ -182,6 +197,12 @@ impl MixerDsp {
     pub fn process(&mut self, sources: Buses, audition: Frame) -> Frame {
         let mut sum = audition;
         for (bus, src) in sources.0.iter().enumerate() {
+            let fx = self.target.fx[bus];
+            let src = if bus == 0 {
+                *src
+            } else {
+                self.effects[bus].process(*src, fx, sources.0[fx.key])
+            };
             for (i, v) in sum.iter_mut().enumerate() {
                 let x = src[i] * self.gains[bus][i];
                 *v += x;
@@ -190,8 +211,12 @@ impl MixerDsp {
                 }
             }
         }
+        let fx = self.target.fx[0];
+        sum = self.effects[0].process(sum.map(|x| x * self.master), fx, sources.0[fx.key]);
+        if self.master == 0. {
+            sum = [0.; 2];
+        }
         for (i, v) in sum.iter_mut().enumerate() {
-            *v *= self.master;
             self.peaks[0][i] = self.peaks[0][i].max(v.abs());
             *v = v.clamp(-1., 1.);
         }

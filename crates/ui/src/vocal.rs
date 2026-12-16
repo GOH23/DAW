@@ -35,14 +35,141 @@ fn label(p: &Path) -> String {
         .to_string_lossy()
         .to_string()
 }
+#[derive(Clone)]
+enum Input {
+    File(PathBuf),
+    Playlist {
+        epoch: u64,
+        slot: project_model::Slot,
+        placement: project_model::Placement,
+        name: String,
+        audio: crate::Clip,
+    },
+}
+impl Input {
+    fn selected(s: &Sampler) -> Option<Self> {
+        let slot = s.rack.selection()?;
+        let p = s.rack.playlist().clip(slot)?;
+        let project_model::ClipSource::Audio { asset, .. } = p.source else {
+            return None;
+        };
+        let (name, audio) = s.rack.asset(asset)?;
+        Some(Self::Playlist {
+            epoch: s.project_epoch,
+            slot,
+            placement: p.clone(),
+            name: name.into(),
+            audio: audio.clone(),
+        })
+    }
+    fn current(&self, s: &Sampler) -> bool {
+        match self {
+            Self::File(_) => true,
+            Self::Playlist {
+                epoch,
+                slot,
+                placement,
+                ..
+            } => s.project_epoch == *epoch && s.rack.playlist().clip(*slot) == Some(placement),
+        }
+    }
+    fn name(&self) -> String {
+        match self {
+            Self::File(p) => label(p),
+            Self::Playlist { slot, name, .. } => format!("{} · {name}", slot.lane + 1),
+        }
+    }
+    fn source(&self) -> sync::Source<'_> {
+        match self {
+            Self::File(p) => sync::Source::File(p),
+            Self::Playlist {
+                placement, audio, ..
+            } => {
+                let project_model::ClipSource::Audio { offset_frames, .. } = placement.source
+                else {
+                    unreachable!()
+                };
+                sync::Source::Stereo {
+                    frames: audio.frames(),
+                    rate: audio.rate(),
+                    start: placement.start,
+                    offset_frames,
+                }
+            }
+        }
+    }
+    fn audition(&self, s: &mut Sampler) {
+        match self {
+            Self::File(p) => s.load(Some(p.clone())),
+            Self::Playlist {
+                placement,
+                audio,
+                name,
+                ..
+            } => {
+                if !self.current(s) {
+                    s.error = Some("Клип изменился".into());
+                    return;
+                }
+                let project_model::ClipSource::Audio { asset, .. } = placement.source else {
+                    return;
+                };
+                if let Some(e) = &mut s.engine
+                    && let Err(err) = e.install(audio.clone())
+                {
+                    s.error = Some(err.to_string());
+                    return;
+                }
+                s.loading = None;
+                s.source = None;
+                s.embedded_name = Some(name.clone());
+                s.current_clip = Some(audio.clone());
+                s.wave = s.rack.waveform(asset).cloned();
+            }
+        }
+    }
+    // A render can finish after a move, undo, or even a project change.
+    // Replace only the original placement and preserve all of its settings.
+    fn replace(&self, s: &mut Sampler, path: &Path) -> Result<(), String> {
+        let Self::Playlist {
+            slot,
+            placement,
+            audio,
+            ..
+        } = self
+        else {
+            return Err("Выберите вокал в Playlist".into());
+        };
+        if !self.current(s) || s.source.as_deref() != Some(path) || s.loading.is_some() {
+            return Err("Исходный клип или дубль изменился".into());
+        }
+        let clip = s.current_clip.clone().ok_or("Откройте дубль B")?;
+        if clip.rate() != audio.rate() || clip.frames().len() != audio.frames().len() {
+            return Err("Длина дубля изменилась".into());
+        }
+        let mut next = placement.clone();
+        let project_model::ClipSource::Audio { asset, .. } = &mut next.source else {
+            return Err("Нужен WAV".into());
+        };
+        *asset = s
+            .rack
+            .keep_audio(label(path), s.wave.clone().ok_or("Нет формы волны")?, clip);
+        s.rack.place(Some(*slot), slot.lane, next, &mut s.engine)?;
+        s.editor_tab = crate::EditorTab::Playlist;
+        s.timeline.pattern_focus = false;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct Editor {
-    input: Option<PathBuf>,
-    rhythm: Option<PathBuf>,
+    input: Option<Input>,
+    rhythm: Option<Input>,
     settings: Settings,
     pending: Option<oneshot::Receiver<Result<Outcome>>>,
     result: Option<Outcome>,
-    source: Option<PathBuf>,
+    bar: u64,
+    source: Option<Input>,
     id: u64,
     pub status: Value,
     error: Option<String>,
@@ -56,8 +183,8 @@ impl Editor {
             .as_deref()
             .map(|n| library_path(library, n))
             .transpose()?;
-        self.input = Some(input);
-        self.rhythm = rhythm;
+        self.input = Some(Input::File(input));
+        self.rhythm = rhythm.map(Input::File);
         self.settings = options(req, bpm);
         self.start()
     }
@@ -68,13 +195,19 @@ impl Editor {
         let settings = self.settings.clone();
         self.id += 1;
         self.source = Some(source.clone());
-        self.status = json!({"id":self.id,"state":"running","clip":label(&source),"reference":rhythm.as_deref().map(label)});
+        self.status = json!({"id":self.id,"state":"running","clip":source.name(),"reference":rhythm.as_ref().map(Input::name)});
         self.error = None;
         self.result = None;
+        self.bar = 1;
         let (tx, rx) = oneshot::channel();
         self.pending = Some(rx);
         tokio::task::spawn_blocking(move || {
-            let _ = tx.send(sync::run(&home, &source, rhythm.as_deref(), &settings));
+            let _ = tx.send(sync::run_sources(
+                &home,
+                source.source(),
+                rhythm.as_ref().map(Input::source),
+                &settings,
+            ));
         });
         Ok(json!({"accepted":true,"id":self.id}))
     }
@@ -91,6 +224,7 @@ impl Editor {
                 self.status = json!({"id":self.id,"state":"complete","clip":self.status["clip"],"reference":self.status["reference"],
                     "bpm":out.bpm,"estimated_bpm":out.estimated_bpm,"dry_run":out.dry_run,"file":file,
                     "before":out.before,"after":out.after,"detected":out.detected,"matched":out.points.len(),
+                    "notes":&out.notes[..out.notes.len().min(64)],"note_count":out.notes.len(),
                     "points":&out.points[..out.points.len().min(128)]});
                 let text = file.unwrap_or_else(|| format!("Точек · {}", out.points.len()));
                 self.result = Some(out);
@@ -104,29 +238,29 @@ impl Editor {
             }
         })
     }
-    fn picker(
-        ui: &mut Ui,
-        which: &str,
-        file: &mut Option<PathBuf>,
-        names: &[String],
-        default: &str,
-    ) {
+    fn picker(ui: &mut Ui, which: &str, file: &mut Option<Input>, names: &[String], default: &str) {
         ui.horizontal(|ui| {
-            let title = file.as_deref().map(label).unwrap_or_else(|| default.into());
+            let title = file
+                .as_ref()
+                .map(Input::name)
+                .unwrap_or_else(|| default.into());
             egui::ComboBox::from_id_salt(which)
-                .width((ui.available_width() - 68.).max(100.))
+                .width((ui.available_width() - 91.).max(100.))
+                .truncate()
                 .selected_text(title)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(file, None, default);
+                    if ui.selectable_label(file.is_none(), default).clicked() {
+                        *file = None;
+                    }
                     for name in names {
                         if ui
                             .selectable_label(
-                                file.as_deref().is_some_and(|p| label(p) == *name),
+                                matches!(file,Some(Input::File(p)) if label(p)==*name),
                                 name,
                             )
                             .clicked()
                         {
-                            *file = library_path(names, name).ok();
+                            *file = library_path(names, name).ok().map(Input::File);
                         }
                     }
                 });
@@ -135,21 +269,30 @@ impl Editor {
                     .add_filter("WAV", &["wav"])
                     .pick_file()
             {
-                *file = Some(p);
+                *file = Some(Input::File(p));
             }
         });
     }
     pub fn show(&mut self, ui: &mut Ui, s: &mut Sampler, names: &[String]) -> Option<String> {
         let mut place = None;
         ui.label(RichText::new("Вокал и бит").strong().size(16.));
-        ui.label(RichText::new("Совместите начало файлов. Для затакта или протяжных гласных уточните точки вручную.").small().color(MUTED));
+        ui.label(RichText::new("Для двух клипов Playlist учитываются их позиции. Для внешних WAV совместите начало файлов.").small().color(MUTED));
+        let selected = Input::selected(s);
+        let valid = self.input.iter().chain(&self.rhythm).all(|x| x.current(s));
+        if !valid {
+            ui.colored_label(ACCENT, "Клип изменился. Выберите его заново.");
+        }
         ui.add_enabled_ui(self.pending.is_none(),|ui|{
             ui.horizontal(|ui|{
                 ui.label("Вокал");
-                if ui.add_enabled(s.source.is_some(),egui::Button::new("Из семплера")).clicked(){self.input=s.source.clone();}
+                if ui.add_enabled(s.source.is_some(),egui::Button::new("Из семплера")).clicked(){self.input=s.source.clone().map(Input::File);}
+                if ui.add_enabled(selected.is_some(),egui::Button::new("Из Playlist")).on_hover_text("Выделите клип WAV в Playlist").clicked(){self.input=selected.clone();}
             });
             Self::picker(ui,"lead",&mut self.input,names,"Выберите WAV");
-            ui.label("Ритм");
+            ui.horizontal(|ui|{
+                ui.label("Ритм");
+                if ui.add_enabled(selected.is_some(),egui::Button::new("Из Playlist")).on_hover_text("Выделите клип ударных").clicked(){self.rhythm=selected;}
+            });
             Self::picker(ui,"reference",&mut self.rhythm,names,"Сетка проекта");
             ui.horizontal_wrapped(|ui|{
                 ui.strong(format!("{} BPM",s.rack.bpm()));
@@ -168,7 +311,7 @@ impl Editor {
             }
             ui.horizontal(|ui|{
                 for (preview,title) in [(true,"Найти точки"),(false,"Создать копию")]{
-                    if ui.add_enabled(self.input.is_some(),crate::button(title,ui.available_width().min(132.),!preview)).clicked(){
+                    if ui.add_enabled(valid && self.input.is_some(),crate::button(title,ui.available_width().min(132.),!preview)).clicked(){
                         self.settings.dry_run=preview;
                         self.settings.bpm=s.rack.bpm();
                         if self.rhythm.is_some(){self.settings.markers.clear();}
@@ -223,21 +366,132 @@ impl Editor {
                 self.settings.strength = 1.;
                 self.rhythm = None;
             }
+            if let Some(last) = out.notes.last() {
+                ui.collapsing(
+                    format!("Мелодия · {} нот", out.notes.len()),
+                    |ui| {
+                        ui.small("Один голос · первые 120 с · 4/4");
+                        let ticks = crate::sequencer::BAR_TICKS;
+                        let bars = (last.start + last.length).div_ceil(ticks);
+                        ui.add(egui::Slider::new(&mut self.bar, 1..=bars).text("Такт"));
+                        let from = (self.bar - 1) * ticks;
+                        let (r, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 74.),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter_at(r);
+                        for i in 0..=4 {
+                            let x = r.left() + r.width() * i as f32 / 4.;
+                            painter.vline(x, r.y_range(), egui::Stroke::new(0.6, MUTED));
+                        }
+                        let mut has_notes = false;
+                        for n in &out.notes {
+                            let start = n.start.max(from);
+                            let end = (n.start + n.length).min(from + ticks);
+                            if end <= start {
+                                continue;
+                            }
+                            has_notes = true;
+                            let x =
+                                |t: u64| r.left() + r.width() * (t - from) as f32 / ticks as f32;
+                            let y = r.bottom() - (n.key as f32 - 34.) * 1.35;
+                            painter.hline(x(start)..=x(end), y, egui::Stroke::new(3., MINT));
+                        }
+                        if ui
+                            .add_enabled(
+                                has_notes && s.rack.selected_channel().is_some(),
+                                egui::Button::new("Заменить ноты канала в Piano Roll"),
+                            )
+                            .on_hover_text("Только выбранный канал · отмена по Ctrl+Z")
+                            .clicked()
+                        {
+                            match s.rack.import_voice(&out.notes, self.bar - 1, &mut s.engine) {
+                                Ok(_) => {
+                                    s.editor_tab = crate::EditorTab::PianoRoll;
+                                    s.error = None;
+                                }
+                                Err(e) => s.error = Some(e),
+                            }
+                        }
+                    },
+                );
+            }
             if let Some(path) = &out.file {
                 ui.horizontal(|ui| {
-                    if ui.button("Открыть A").clicked() {
-                        s.load(self.source.clone());
+                    if ui.button("Открыть A").clicked()
+                        && let Some(source) = &self.source
+                    {
+                        source.audition(s);
                     }
                     if ui.button("Открыть B").clicked() {
                         s.load(Some(path.clone()));
                     }
                 });
                 ui.small("Пробел — прослушать открытый дубль");
+                if let Some(source @ Input::Playlist { .. }) = &self.source {
+                    let ready = source.current(s)
+                        && s.source.as_ref() == Some(path)
+                        && s.loading.is_none()
+                        && s.rack.bpm() == out.bpm;
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Заменить исходный клип на B"))
+                        .on_hover_text("Откройте B при исходном темпе · отмена по Ctrl+Z")
+                        .clicked()
+                    {
+                        s.error = source.replace(s, path).err();
+                    }
+                }
                 if ui.button("+ Копию в Playlist").clicked() {
                     place = Some(label(path));
                 }
             }
         }
         place
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_model::{ClipSource, MASTER, Placement};
+    #[test]
+    fn playlist_replacement_preserves_trim_route_and_undo_and_rejects_stale_positions() {
+        let mut s = Sampler::default();
+        let audio = crate::factory::kit(48000).unwrap().remove(0);
+        let wave = crate::Waveform::new(&audio, 48000);
+        let asset = s.rack.keep_audio("old".into(), wave.clone(), audio.clone());
+        let p = Placement {
+            start: 960,
+            length: 120,
+            source: ClipSource::Audio {
+                asset,
+                offset_frames: 100,
+                gain_db: -6,
+                insert: MASTER,
+            },
+        };
+        s.rack.place(None, 0, p.clone(), &mut s.engine).unwrap();
+        let original = Input::selected(&s).unwrap();
+        let slot = s.rack.selection().unwrap();
+        let file = Path::new("aligned.wav");
+        s.current_clip = Some(crate::factory::kit(48000).unwrap().remove(0));
+        s.wave = Some(wave);
+        s.source = Some(file.to_owned());
+        original.replace(&mut s, file).unwrap();
+        let placed = s.rack.playlist().clip(slot).unwrap();
+        let ClipSource::Audio { asset: new, .. } = placed.source else {
+            panic!()
+        };
+        assert_ne!(asset, new);
+        let mut expected = p.clone();
+        if let ClipSource::Audio { asset, .. } = &mut expected.source {
+            *asset = new;
+        }
+        assert_eq!(placed, &expected);
+        assert!(original.replace(&mut s, file).is_err());
+        s.rack.playlist_history(false, &mut s.engine).unwrap();
+        assert_eq!(s.rack.playlist().clip(slot), Some(&p));
+        s.rack.nudge(slot, 1, &mut s.engine).unwrap();
+        assert!(original.replace(&mut s, file).is_err());
     }
 }

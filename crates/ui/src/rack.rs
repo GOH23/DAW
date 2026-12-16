@@ -1051,6 +1051,54 @@ impl ChannelRack {
         }
     }
 
+    pub fn import_voice(
+        &mut self,
+        notes: &[native_audio::audio::sync::PitchNote],
+        bar: u64,
+        transport: &mut dyn RackTransport,
+    ) -> Result<bool, String> {
+        let channel = self.selected_channel().ok_or("Выберите канал")?;
+        let from = bar * BAR_TICKS;
+        let notes: Vec<Note> = notes
+            .iter()
+            .filter_map(|n| {
+                let lo = n.start.max(from);
+                let hi = (n.start + n.length).min(from + BAR_TICKS);
+                (lo < hi).then(|| Note {
+                    channel,
+                    start: lo - from,
+                    length: hi - lo,
+                    key: n.key,
+                    velocity: n.velocity,
+                })
+            })
+            .collect();
+        if notes.is_empty() {
+            return Err("В этом такте нет устойчивых нот".into());
+        }
+        self.import_notes(channel, notes, transport)
+    }
+    pub fn import_notes(
+        &mut self,
+        channel: ChannelId,
+        notes: Vec<Note>,
+        transport: &mut dyn RackTransport,
+    ) -> Result<bool, String> {
+        let pattern = self.pattern_id;
+        self.piano.drag = None;
+        let edit = PatternEdit::ImportChannel {
+            channel,
+            notes,
+            chords: vec![],
+        };
+        let changed = self.run_pattern_change(transport, move |history, project| {
+            history.apply(project, pattern, edit)
+        })?;
+        self.piano.clear_note_state();
+        self.piano.scroll_to_note = true;
+        Ok(changed)
+    }
+
     /// Snapshot everything a pattern edit can change, so a refused active
     /// replacement (or a model error) can restore the exact prior state. Drag,
     /// velocity draft and the import text/panel are transient editor state and

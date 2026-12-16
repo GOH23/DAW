@@ -12,12 +12,14 @@ const RED: Color32 = Color32::from_rgb(255, 111, 126);
 type Meters = [[f32; 2]; BUSES];
 
 pub struct Desk {
+    fx: u8,
     pub db: Meters,
     high: Meters,
 }
 impl Default for Desk {
     fn default() -> Self {
         Self {
+            fx: 1,
             db: [[MIN_DB; 2]; BUSES],
             high: [[MIN_DB; 2]; BUSES],
         }
@@ -86,7 +88,7 @@ impl Sampler {
                 "solo":bus.solo,"meter_dbfs":db_pair(self.desk.db[i]),"peak_dbfs":db_pair(self.desk.high[i])}),
             );
         }
-        json!({"channels":channels,"buses":buses,"visible":self.editor_tab==EditorTab::Mixer})
+        json!({"effects":mixer.effects,"channels":channels,"buses":buses,"visible":self.editor_tab==EditorTab::Mixer})
     }
 
     pub fn mix_actions(&mut self, ui: &mut Ui) {
@@ -174,7 +176,84 @@ impl Sampler {
         strips
     }
 
+    fn effects(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Шина");
+            route_menu(ui, "fx-bus", &mut self.desk.fx);
+            let mut fx = self.rack.mixer().effects[self.desk.fx as usize];
+            let old = fx;
+            ui.checkbox(&mut fx.bypass, "Обход");
+            ui.checkbox(&mut fx.limiter, "Лимитер");
+            if ui.button("Сброс FX").clicked() {
+                fx = Default::default();
+            }
+            ui.end_row();
+            for (title, v) in [("НЧ", &mut fx.bass_db), ("ВЧ", &mut fx.treble_db)] {
+                ui.label(title);
+                ui.add(
+                    egui::DragValue::new(v)
+                        .speed(0.1)
+                        .range(-12.0..=12.)
+                        .suffix(" дБ"),
+                );
+            }
+            for (title, v) in [
+                ("Компрессия", &mut fx.compressor),
+                ("Эхо", &mut fx.delay),
+                ("Реверберация", &mut fx.room),
+            ] {
+                ui.label(title);
+                ui.add(
+                    egui::DragValue::new(v)
+                        .speed(0.01)
+                        .range(0.0..=1.)
+                        .fixed_decimals(2),
+                );
+            }
+            ui.label("Сайдчейн");
+            egui::ComboBox::from_id_salt("key")
+                .selected_text(if fx.sidechain == 0 {
+                    "Свой".into()
+                } else {
+                    bus_name(fx.sidechain)
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut fx.sidechain, 0, "Свой");
+                    for key in 1..=4 {
+                        if key != self.desk.fx {
+                            ui.selectable_value(&mut fx.sidechain, key, bus_name(key));
+                        }
+                    }
+                });
+            if old != fx {
+                let edit = MixEdit {
+                    insert: self.desk.fx,
+                    bass_db: Some(fx.bass_db),
+                    treble_db: Some(fx.treble_db),
+                    compressor: Some(fx.compressor),
+                    delay: Some(fx.delay),
+                    room: Some(fx.room),
+                    limiter: Some(fx.limiter),
+                    bypass: Some(fx.bypass),
+                    sidechain: Some(fx.sidechain),
+                    ..Default::default()
+                };
+                self.error = self
+                    .rack
+                    .edit_mix(
+                        &edit,
+                        ui.input(|i| i.pointer.primary_down()),
+                        &mut self.engine,
+                    )
+                    .err();
+            }
+        });
+    }
     pub fn show_mixer(&mut self, ui: &mut Ui) {
+        ui.collapsing(
+            "FX   ·   Эквалайзер, динамика и пространство",
+            |ui| self.effects(ui),
+        );
         if !ui.input(|i| i.pointer.primary_down()) {
             self.rack.end_mix_gesture();
         }
