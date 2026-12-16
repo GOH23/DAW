@@ -76,6 +76,12 @@ pub fn vocal_bars(lyrics: &str, bpm: f64) -> Option<u32> {
     Some(((seconds * bpm / 240.).ceil() as u32).max(1))
 }
 
+pub fn description(req: &Create) -> String {
+    let detail = req.prompt.as_deref().unwrap_or("").trim();
+    req.genre
+        .map_or_else(|| detail.to_owned(), |g| g.prompt(req.kind, detail))
+}
+
 pub struct Batch {
     pub job: Request,
     pub takes: u32,
@@ -131,7 +137,11 @@ impl Batch {
             kind != Stems || req.seed.is_none(),
             "Стемы не используют seed"
         );
-        let text = req.prompt.as_deref().unwrap_or("").trim();
+        ensure!(
+            req.genre.is_none() || matches!(kind, Music | Vocal | Sample),
+            "Жанр доступен для музыки, семплов и вокала"
+        );
+        let text = description(req);
         let lyrics = req.lyrics.as_deref().unwrap_or("").trim();
         if kind == Vocal {
             ensure!(
@@ -175,7 +185,7 @@ impl Batch {
                 format!("{text}, isolated one-shot sound, clean recording, no background music")
             }
             Vocal => format!("{text}, clear lead singing, upfront vocals, {bpm} BPM"),
-            Melody | Stems => text.into(),
+            Melody | Stems => text,
         };
         let job = Request {
             id: model.id.to_owned(),
@@ -221,7 +231,7 @@ impl Batch {
         let suggested = vocal_bars(&j.lyrics, j.bpm);
         let short = suggested.is_some_and(|bars| j.duration() < bars as f64 * 240. / j.bpm);
         let seeds: Vec<_> = (0..self.takes).map(|i| j.seed.wrapping_add(i)).collect();
-        serde_json::json!({"dry_run":true,"model":j.id,"bpm":j.bpm,"bars":j.generation.bars,
+        serde_json::json!({"dry_run":true,"prompt":j.prompt,"model":j.id,"bpm":j.bpm,"bars":j.generation.bars,
             "seconds":duration,"suggested_vocal_bars":suggested,"lyrics_may_not_fit":short,
             "seeds":if j.id=="demucs" {vec![]} else {seeds},
             "missing_models":missing,"runtime_missing":j.id!="melody" && !runtime,
@@ -280,6 +290,26 @@ mod tests {
             false,
         )
     }
+    #[test]
+    fn genre_preserves_user_details_lyrics_and_current_tempo() {
+        let plain = plan(json!({"kind":"music","genre":"montagem","prompt":"alto sax"})).unwrap();
+        assert!(plain.job.prompt.contains("montagem") && plain.job.prompt.contains("alto sax"));
+        assert_eq!(plain.job.bpm, 96.);
+        assert_eq!(plain.preview(&[], false)["prompt"], plain.job.prompt);
+        let sample = plan(json!({"kind":"sample","genre":"phonk"})).unwrap();
+        assert!(sample.job.prompt.contains("cowbell"));
+        let named =
+            plan(json!({"kind":"sample","genre":"brazilian-phonk","prompt":"rimshot"})).unwrap();
+        assert!(named.job.prompt.contains("rimshot") && !named.job.prompt.contains("cowbell"));
+        let sung =
+            plan(json!({"kind":"vocal","genre":"funk","lyrics":"空へ","language":"ja"})).unwrap();
+        assert_eq!(sung.job.lyrics, "空へ");
+        assert!(sung.job.prompt.contains("call and response"));
+        assert!(plan(json!({"kind":"melody","genre":"montagem"})).is_err());
+        assert!(plan(json!({"kind":"vocal","genre":"montagem"})).is_err());
+        assert!(plan(json!({"kind":"music","genre":"invalid"})).is_err());
+    }
+
     #[test]
     fn auto_selection_and_tempo() {
         for (kind, _) in KINDS {

@@ -37,7 +37,7 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 26);
+    assert_eq!(tools.len(), 27);
     for name in [
         "daw_notes",
         "daw_create",
@@ -46,6 +46,7 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
         "daw_dequeue",
         "daw_sync",
         "daw_vocal",
+        "daw_genre",
         "daw_follow",
         "daw_apply_follow",
         "daw_audio",
@@ -262,4 +263,60 @@ fn offline_analysis_and_alignment_do_not_require_weights_or_a_device() {
     assert_ne!(aligned["file"], looped["file"]);
     assert!(std::fs::read(&file).unwrap().as_slice() == include_bytes!("../assets/Orbit.wav"));
     assert!(!dir.path().join("models").exists());
+}
+
+#[test]
+fn editable_genre_project_preview_create_reopen_and_no_clobber() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("beat.daw");
+    let run = || {
+        let mut cmd = Command::new(EXE);
+        cmd.env("DAW_HOME", dir.path())
+            .args(["genre", "montagem", "--bars", "4", "--bpm", "142"]);
+        cmd
+    };
+    let plan = run().output().unwrap();
+    assert!(plan.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&plan.stdout).unwrap()["bpm"],
+        142
+    );
+    assert!(!file.exists());
+    assert!(
+        run()
+            .arg("--output")
+            .arg(&file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(
+        !run()
+            .arg("--output")
+            .arg(&file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    let wav = dir.path().join("test.wav");
+    let export = Command::new(EXE)
+        .env("DAW_HOME", dir.path())
+        .arg("export")
+        .arg(&file)
+        .arg("--output")
+        .arg(&wav)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let report: Value = serde_json::from_slice(&export.stdout).unwrap();
+    let peak = report["result"]["mix"]["peak_dbfs"].as_f64().unwrap();
+    assert!((-20.0..0.0).contains(&peak));
 }

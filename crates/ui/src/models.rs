@@ -75,6 +75,7 @@ impl Queue {
 pub struct Models {
     queue: Queue,
     model: Model,
+    pub genre: Option<studio_control::Genre>,
     prompt: String,
     lyrics: String,
     seed: u32,
@@ -113,6 +114,7 @@ impl Default for Models {
         let mut panel = Self {
             queue: Default::default(),
             model: MODELS[0],
+            genre: None,
             prompt: String::new(),
             lyrics: String::new(),
             seed: 7,
@@ -241,12 +243,9 @@ impl Models {
             plan["missing_models"] == serde_json::json!([]) && plan["runtime_missing"] == false,
             "Проверьте установку модели и audio.cpp"
         );
-        let ticket = self.queue.push(
-            batch,
-            req.kind,
-            true,
-            req.prompt.clone().unwrap_or_default(),
-        )?;
+        let ticket = self
+            .queue
+            .push(batch, req.kind, true, creation::description(req))?;
         Ok(serde_json::json!({"accepted":true,"ticket":ticket,"plan":plan}))
     }
     pub fn dequeue(&mut self, id: u64) -> Result<()> {
@@ -318,7 +317,7 @@ impl Models {
         let id = self.render_batch(batch, req.kind)?;
         if let Some((job, _, _)) = &mut self.external {
             // The form adds the task-specific description at submit time.
-            job.prompt = req.prompt.clone().unwrap_or_default();
+            job.prompt = creation::description(req);
         }
         Ok(
             serde_json::json!({"accepted":true,"id":id,"native":self.status(),"lyrics_may_not_fit":preview["lyrics_may_not_fit"],"suggested_vocal_bars":preview["suggested_vocal_bars"]}),
@@ -687,6 +686,7 @@ impl Models {
                 }
                 if idle && ui.button("Перенести настройки в форму").clicked()
                 {
+                    self.genre = None;
                     self.prompt = job.prompt.clone();
                     self.lyrics = job.lyrics.clone();
                     self.seconds = job.seconds.clamp(1, m.max_seconds());
@@ -776,6 +776,23 @@ impl Models {
                 ),
                 _ => ("Описание музыки", "Warm piano, deep bass, broken beat…"),
             };
+            egui::ComboBox::from_id_salt("ai_genre")
+                .width(ui.available_width())
+                .selected_text(
+                    self.genre
+                        .map_or("Жанр · свой стиль", studio_control::Genre::name),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.genre, None, "Жанр · свой стиль");
+                    for genre in studio_control::Genre::ALL {
+                        ui.selectable_value(&mut self.genre, Some(genre), genre.name())
+                            .on_hover_text(genre.description());
+                    }
+                });
+            if let Some(genre) = self.genre {
+                ui.small(genre.description())
+                    .on_hover_text(genre.prompt(self.task, &self.prompt));
+            }
             ui.label(label);
             ui.add(
                 egui::TextEdit::multiline(&mut self.prompt)
@@ -927,6 +944,7 @@ impl Models {
         let req = Create {
             dry_run: false,
             kind: self.task,
+            genre: self.genre.filter(|_| timed),
             model: Some(m.id.into()),
             prompt: timed.then(|| self.prompt.clone()),
             lyrics: (self.task == Kind::Vocal).then(|| self.lyrics.clone()),
@@ -990,9 +1008,9 @@ impl Models {
         {
             if idle && self.queue.waiting.is_empty() {
                 self.start(Some(batch), None);
-            } else if let Err(e) = self
-                .queue
-                .push(batch, self.task, false, self.prompt.clone())
+            } else if let Err(e) =
+                self.queue
+                    .push(batch, self.task, false, creation::description(&req))
             {
                 sampler.error = Some(e.to_string());
             }

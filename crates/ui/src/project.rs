@@ -15,11 +15,17 @@ use studio_control::{OutputKind, ProjectAction};
 use tokio::sync::oneshot;
 
 enum Finished {
-    Open(Box<ChannelRack>, Option<PathBuf>),
+    Open(
+        Box<ChannelRack>,
+        Option<PathBuf>,
+        Option<studio_control::Genre>,
+    ),
     Save(Box<Header>, PathBuf, bool),
     Output(Value, PathBuf),
 }
 pub struct Files {
+    genres: crate::genres::Browser,
+    pub opened_genre: Option<studio_control::Genre>,
     path: Option<PathBuf>,
     last_output: Option<PathBuf>,
     clean: Option<Header>,
@@ -41,6 +47,8 @@ pub struct Files {
 impl Default for Files {
     fn default() -> Self {
         Self {
+            genres: Default::default(),
+            opened_genre: None,
             path: None,
             last_output: None,
             clean: None,
@@ -125,6 +133,54 @@ impl Files {
         });
         Ok(json!({"accepted":true,"id":self.id}))
     }
+    pub fn genre(&mut self, s: &Sampler, req: studio_control::GenreProject) -> Result<Value> {
+        let recipe = crate::rack::genre::Recipe::new(req.beat)?;
+        ensure!(!req.open || req.create, "Для открытия укажите create");
+        let preview = recipe.preview();
+        if !req.create {
+            return Ok(preview);
+        }
+        ensure!(
+            !self.opening && !self.closing && self.pending.is_none(),
+            "Дождитесь работы с проектом"
+        );
+        let mut backup = None;
+        if req.open {
+            s.voice_ready()?;
+            crate::placement::ready(s)?;
+            ensure!(
+                self.recorder.is_none() && s.loading.is_none(),
+                "Завершите запись или загрузку"
+            );
+            let previous = s.rack.session();
+            if self.changed(&previous.header) && self.clean.is_some() {
+                backup = Some((previous, self.recovery_path()?));
+            }
+        }
+        let rate = s.rate();
+        let mut path = fresh("projects", "daw")?;
+        path.set_file_name(format!("{}-{}", req.beat.genre.name(), name(&path)));
+        let mut ticket = self.start("Жанры", move || {
+            let rack = recipe.build(rate)?;
+            if let Some((old, file)) = backup {
+                old.save(&file, true)?;
+            }
+            rack.session().save(&path, false)?;
+            if req.open {
+                Ok(Finished::Open(
+                    Box::new(rack),
+                    Some(path),
+                    Some(req.beat.genre),
+                ))
+            } else {
+                Ok(Finished::Output(recipe.preview(), path))
+            }
+        })?;
+        self.opening = req.open;
+        self.status = self.job_status.clone();
+        ticket["plan"] = preview;
+        Ok(ticket)
+    }
     pub fn remote(&mut self, s: &Sampler, req: ProjectAction) -> Result<Value> {
         s.voice_ready()?;
         ensure!(
@@ -184,6 +240,7 @@ impl Files {
             Ok(Finished::Open(
                 Box::new(next),
                 if recovery { None } else { path },
+                None,
             ))
         })?;
         self.opening = true;
@@ -272,8 +329,9 @@ impl Files {
     }
     fn finish(&mut self, s: &mut Sampler, result: Finished) -> Result<()> {
         let path = match result {
-            Finished::Open(r, path) => {
+            Finished::Open(r, path, genre) => {
                 s.mount(*r)?;
+                self.opened_genre = genre;
                 self.path = path;
                 self.clean = Some(s.rack.session().header);
                 self.recovered = None;
@@ -401,6 +459,7 @@ impl Files {
     pub fn bar(&mut self, ui: &mut Ui, s: &mut Sampler, inserting: bool) {
         let enabled = self.pending.is_none() && !inserting && s.loading.is_none() && !self.closing;
         let mut action = None;
+        let mut beat = None;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
             ui.spacing_mut().button_padding = egui::vec2(8., 3.);
@@ -436,6 +495,7 @@ impl Files {
                         }
                     }
                 });
+                beat = self.genres.menu(ui);
                 if ui.button("Сохранить").clicked() {
                     action = Some(0);
                 }
@@ -537,6 +597,12 @@ impl Files {
             )
             .on_hover_text(&self.message);
         });
+        if let Some(req) = beat
+            && enabled
+            && let Err(e) = self.genre(s, req)
+        {
+            self.fail(e);
+        }
         if let Some(n) = action
             && enabled
             && let Err(e) = self.action(s, n)

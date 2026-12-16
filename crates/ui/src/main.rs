@@ -8,6 +8,7 @@ mod export;
 mod factory;
 mod flash;
 mod follow;
+mod genres;
 mod lab;
 mod mixer;
 mod model_cli;
@@ -68,6 +69,8 @@ struct Options {
 
 #[derive(clap::Subcommand)]
 enum CliMode {
+    /// Generate a new editable Brazilian beat project, or print a preview.
+    Genre(rack::genre::Offline),
     /// Time-align a local vocal WAV offline. Paths can be relative or absolute.
     Sync {
         #[command(flatten)]
@@ -103,6 +106,7 @@ enum CliMode {
 async fn main() -> anyhow::Result<()> {
     let opts = Options::parse();
     match opts.mode {
+        Some(CliMode::Genre(req)) => req.run()?,
         Some(CliMode::Vocal(req)) => req.run()?,
         Some(CliMode::Follow(req)) => req.run()?,
         Some(CliMode::Sync { request, bpm }) => vocal::offline(request, bpm)?,

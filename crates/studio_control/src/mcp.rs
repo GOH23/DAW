@@ -71,6 +71,12 @@ impl Studio {
         self.execute(Command::Dequeue(req)).await
     }
     #[tool(
+        description = "Preview an editable Brazilian genre beat without AI weights. Set create=true to save a new portable project. Only set open=true if the user requested switching projects. Poll daw_status.project for the matching id. No playback."
+    )]
+    async fn daw_genre(&self, Parameters(req): Parameters<super::GenreProject>) -> CallToolResult {
+        self.execute(Command::Genre(req)).await
+    }
+    #[tool(
         description = "Inspect one Playlist WAV by lane and start_ticks. For requested vocal edits supply its fresh revision and a one-based note. Use detect=true with revision on an unmarked WAV. Unit selects a recorded syllable, text and phones only annotate. Poll daw_status.vocal_roll by id. No playback."
     )]
     async fn daw_vocal(&self, Parameters(req): Parameters<super::Vocal>) -> CallToolResult {
@@ -151,7 +157,7 @@ impl Studio {
     }
 
     #[tool(
-        description = "Create local music, vocal (sung lyrics, optional HTDemucs isolation), sample, tempo-length loop, melody, stems or Stable Audio variation. Use dry_run=true to preview settings and estimate lyric length without rendering. Uses installed weights only. For renders poll daw_status.native for the matching id, state, files and takes. Does not play or edit the Playlist."
+        description = "Create local music, vocal (sung lyrics, optional HTDemucs isolation), sample, tempo-length loop, melody, stems or Stable Audio variation. For music, vocal and sample use genre to select a Brazilian style. Use dry_run=true to preview settings and estimate lyric length without rendering. Uses installed weights only. For renders poll daw_status.native for the matching id, state, files and takes. Does not play or edit the Playlist."
     )]
     async fn daw_create(&self, Parameters(req): Parameters<Create>) -> CallToolResult {
         self.execute(Command::Create(req)).await

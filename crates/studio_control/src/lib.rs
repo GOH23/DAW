@@ -1,5 +1,7 @@
 //! Local control plane shared by the GUI, terminal and stdio MCP clients.
 #![forbid(unsafe_code)]
+mod genre;
+pub use genre::{Beat, Genre, GenreProject};
 mod ipc;
 mod mcp;
 mod profiles;
@@ -101,7 +103,10 @@ pub struct Create {
     /// Optional compatible installed model. Defaults to automatic selection.
     #[arg(long)]
     pub model: Option<String>,
-    /// Style and instruments, sound description or vocal character. Required for music, sample and vocal.
+    /// Optional Brazilian style preset for music, sample or vocal.
+    #[arg(long, value_enum)]
+    pub genre: Option<Genre>,
+    /// Style and instruments, sound description or vocal character. Optional with genre.
     #[arg(long)]
     pub prompt: Option<String>,
     /// Words to sing, required for vocal only.
@@ -315,6 +320,8 @@ pub enum Command {
     Enqueue(Create),
     /// Cancel one waiting or running queue entry.
     Dequeue(Ticket),
+    /// Preview or create an editable genre project without model weights.
+    Genre(GenreProject),
     /// Read or edit one vocal note, or detect a new part on a Playlist WAV.
     Vocal(Vocal),
     /// Preview a shared instrument timing edit using the Playlist vocal as the clock.

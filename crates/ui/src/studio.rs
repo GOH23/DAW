@@ -130,6 +130,13 @@ impl Studio {
         let s = &mut self.sampler;
         let engine = s.engine.as_ref().filter(|e| !e.failed());
         match command {
+            Command::Genre(req) => {
+                ensure!(
+                    !req.open || !self.inserts.busy(),
+                    "Дождитесь загрузки клипа"
+                );
+                return self.files.genre(s, req);
+            }
             Command::Vocal(req) => return s.voice_request(req),
             Command::Notes(req) => return crate::notes::dispatch(s, req),
             Command::Project(req) => {
@@ -307,6 +314,9 @@ impl Studio {
         self.sampler.poll();
         if self.files.poll(&mut self.sampler) {
             self.refresh();
+        }
+        if let Some(genre) = self.files.opened_genre.take() {
+            self.models.genre = Some(genre);
         }
         if let Some((client, result)) = self.inserts.poll(&mut self.sampler) {
             match result {

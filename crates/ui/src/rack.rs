@@ -32,6 +32,7 @@
 //! compiles the updated Pattern.
 
 mod arrangement;
+pub mod genre;
 mod mix;
 pub mod session;
 pub use arrangement::Mode;
