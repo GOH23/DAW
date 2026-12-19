@@ -3,8 +3,10 @@ pub mod audio;
 mod catalog;
 mod generation;
 mod gguf;
+pub mod singer;
 pub use generation::Generation;
 mod melody;
+pub use melody::motif;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use catalog::{MODELS, Model, find};

@@ -20,6 +20,7 @@ mod playlist;
 mod project;
 mod rack;
 mod sequencer;
+mod songwriter;
 mod studio;
 mod vocal;
 mod voice;
@@ -71,6 +72,8 @@ struct Options {
 enum CliMode {
     /// Generate a new editable Brazilian beat project, or print a preview.
     Genre(rack::genre::Offline),
+    /// Build a complete multitrack song, or print a preview.
+    Song(rack::song::Offline),
     /// Time-align a local vocal WAV offline. Paths can be relative or absolute.
     Sync {
         #[command(flatten)]
@@ -107,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
     let opts = Options::parse();
     match opts.mode {
         Some(CliMode::Genre(req)) => req.run()?,
+        Some(CliMode::Song(req)) => req.run()?,
         Some(CliMode::Vocal(req)) => req.run()?,
         Some(CliMode::Follow(req)) => req.run()?,
         Some(CliMode::Sync { request, bpm }) => vocal::offline(request, bpm)?,

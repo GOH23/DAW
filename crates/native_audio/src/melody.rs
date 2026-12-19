@@ -68,6 +68,16 @@ fn sample(scores: &mut [f32], seed: &mut u64) -> usize {
 }
 
 pub fn generate(path: &Path, seed: u32, bpm: f64) -> Result<(Vec<f32>, String)> {
+    Ok(synthesize(&sequence(path, seed)?, bpm))
+}
+
+/// Return sixteenth-note events for the song arranger, without synthesizing a preview.
+pub fn motif(home: &Path, seed: u32) -> Result<[Option<u8>; 16]> {
+    let path = crate::find("melody")?.verify(home, &mut |_| Ok(()))?;
+    Ok(sequence(&path, seed)?.map(|e| (e >= 2).then_some((e + 46) as u8)))
+}
+
+fn sequence(path: &Path, seed: u32) -> Result<[usize; 16]> {
     let bytes = std::fs::read(path)?;
     ensure!(bytes.len() == 12_988_568, "Ожидался checkpoint basic_rnn");
     let weights: Vec<_> = bytes
@@ -100,7 +110,7 @@ pub fn generate(path: &Path, seed: u32, bpm: f64) -> Result<(Vec<f32>, String)> 
         }
         events[step] = sample(&mut logits, &mut seed);
     }
-    Ok(synthesize(&events, bpm))
+    Ok(events)
 }
 
 fn synthesize(events: &[usize; 16], bpm: f64) -> (Vec<f32>, String) {

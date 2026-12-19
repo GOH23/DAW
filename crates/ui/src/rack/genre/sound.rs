@@ -280,7 +280,7 @@ impl Drum {
 
 /// A bar of rising filtered noise, a short breath before the downbeat,
 /// then a stereo crash and descending pitch sweep. Kept off the kick bus.
-pub(super) fn sweep(rate: u32, bpm: u16, mut seed: u32) -> Result<Clip> {
+pub(in crate::rack) fn sweep(rate: u32, bpm: u16, mut seed: u32) -> Result<Clip> {
     let bar = 240. / bpm as f32;
     let n = (rate as f32 * bar * 2.).round() as usize;
     let mut samples = Vec::with_capacity(n * 2);

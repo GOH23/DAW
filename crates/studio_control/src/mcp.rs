@@ -71,6 +71,12 @@ impl Studio {
         self.execute(Command::Dequeue(req)).await
     }
     #[tool(
+        description = "Preview a complete 32, 48 or 64 bar song including section map, lyrics and installed models. Use create=true for a new .daw with editable patterns and optional DiffSinger vocals. Poll daw_status.project by id. Use open=true only on explicit request."
+    )]
+    async fn daw_song(&self, Parameters(req): Parameters<super::SongProject>) -> CallToolResult {
+        self.execute(Command::Song(req)).await
+    }
+    #[tool(
         description = "Preview an editable Brazilian genre beat without AI weights. Set create=true to save a new portable project. Only set open=true if the user requested switching projects. Poll daw_status.project for the matching id. No playback."
     )]
     async fn daw_genre(&self, Parameters(req): Parameters<super::GenreProject>) -> CallToolResult {

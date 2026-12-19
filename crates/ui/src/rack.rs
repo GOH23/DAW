@@ -35,6 +35,7 @@ mod arrangement;
 pub mod genre;
 mod mix;
 pub mod session;
+pub mod song;
 pub use arrangement::Mode;
 use audio_engine::mixer::Mix;
 

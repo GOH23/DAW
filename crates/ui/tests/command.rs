@@ -37,7 +37,7 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
     .unwrap();
     let list = read();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 28);
     for name in [
         "daw_notes",
         "daw_create",
@@ -47,6 +47,7 @@ fn mcp_negotiates_and_reports_disconnected_studio() {
         "daw_sync",
         "daw_vocal",
         "daw_genre",
+        "daw_song",
         "daw_follow",
         "daw_apply_follow",
         "daw_audio",
@@ -319,4 +320,47 @@ fn editable_genre_project_preview_create_reopen_and_no_clobber() {
     let report: Value = serde_json::from_slice(&export.stdout).unwrap();
     let peak = report["result"]["mix"]["peak_dbfs"].as_f64().unwrap();
     assert!((-20.0..0.0).contains(&peak));
+}
+
+#[test]
+fn full_song_preview_is_offline_and_cannot_overwrite_a_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(EXE)
+            .env("DAW_HOME", dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let preview = run(&[
+        "song",
+        "liquid-dnb",
+        "--voice",
+        "ja",
+        "--harmony",
+        "--neural",
+    ]);
+    assert!(preview.status.success());
+    let json: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json["singer_installed"], false);
+    assert_eq!(json["bpm"], 172);
+    assert_eq!(json["lanes"].as_array().unwrap().len(), 9);
+    assert_eq!(json["score"].as_str().unwrap().lines().count(), 8);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    for args in [
+        &["song", "lofi", "--harmony"][..],
+        &["song", "lofi", "--voice", "ru", "--lyrics", "bad"],
+        &["song", "lofi", "--bpm", "55"],
+        &["song", "synthwave", "--bars", "36"],
+    ] {
+        assert!(!run(args).status.success());
+    }
+    let path = dir.path().join("song.daw");
+    std::fs::write(&path, b"existing").unwrap();
+    assert!(
+        !run(&["song", "lofi", "--output", path.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"existing");
 }

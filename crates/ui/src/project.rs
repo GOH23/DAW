@@ -23,7 +23,12 @@ enum Finished {
     Save(Box<Header>, PathBuf, bool),
     Output(Value, PathBuf),
 }
+enum NewProject {
+    Beat(crate::rack::genre::Recipe, studio_control::Genre),
+    Song(crate::rack::song::Plan),
+}
 pub struct Files {
+    writer: crate::songwriter::Writer,
     genres: crate::genres::Browser,
     pub opened_genre: Option<studio_control::Genre>,
     path: Option<PathBuf>,
@@ -48,6 +53,7 @@ impl Default for Files {
     fn default() -> Self {
         Self {
             genres: Default::default(),
+            writer: Default::default(),
             opened_genre: None,
             path: None,
             last_output: None,
@@ -135,9 +141,35 @@ impl Files {
     }
     pub fn genre(&mut self, s: &Sampler, req: studio_control::GenreProject) -> Result<Value> {
         let recipe = crate::rack::genre::Recipe::new(req.beat)?;
-        ensure!(!req.open || req.create, "Для открытия укажите create");
-        let preview = recipe.preview();
-        if !req.create {
+        self.generate(
+            s,
+            req.create,
+            req.open,
+            NewProject::Beat(recipe, req.beat.genre),
+        )
+    }
+    pub fn song(&mut self, s: &Sampler, req: studio_control::SongProject) -> Result<Value> {
+        self.generate(
+            s,
+            req.create,
+            req.open,
+            NewProject::Song(crate::rack::song::Plan::new(req.song)?),
+        )
+    }
+    fn generate(
+        &mut self,
+        s: &Sampler,
+        create: bool,
+        open: bool,
+        project: NewProject,
+    ) -> Result<Value> {
+        ensure!(!open || create, "Для открытия укажите create");
+        let (preview, genre, action) = match &project {
+            NewProject::Beat(recipe, g) => (recipe.preview(), Some(*g), "Жанры"),
+            NewProject::Song(plan) => (plan.preview(), None, "Песня"),
+        };
+        let report = preview.clone();
+        if !create {
             return Ok(preview);
         }
         ensure!(
@@ -145,7 +177,7 @@ impl Files {
             "Дождитесь работы с проектом"
         );
         let mut backup = None;
-        if req.open {
+        if open {
             s.voice_ready()?;
             crate::placement::ready(s)?;
             ensure!(
@@ -159,24 +191,27 @@ impl Files {
         }
         let rate = s.rate();
         let mut path = fresh("projects", "daw")?;
-        path.set_file_name(format!("{}-{}", req.beat.genre.name(), name(&path)));
-        let mut ticket = self.start("Жанры", move || {
-            let rack = recipe.build(rate)?;
+        path.set_file_name(format!(
+            "{}-{}",
+            preview["name"].as_str().unwrap_or(action),
+            name(&path)
+        ));
+        let mut ticket = self.start(action, move || {
+            let rack = match project {
+                NewProject::Beat(recipe, _) => recipe.build(rate)?,
+                NewProject::Song(plan) => plan.build(rate)?,
+            };
             if let Some((old, file)) = backup {
                 old.save(&file, true)?;
             }
             rack.session().save(&path, false)?;
-            if req.open {
-                Ok(Finished::Open(
-                    Box::new(rack),
-                    Some(path),
-                    Some(req.beat.genre),
-                ))
+            if open {
+                Ok(Finished::Open(Box::new(rack), Some(path), genre))
             } else {
-                Ok(Finished::Output(recipe.preview(), path))
+                Ok(Finished::Output(report, path))
             }
         })?;
-        self.opening = req.open;
+        self.opening = open;
         self.status = self.job_status.clone();
         ticket["plan"] = preview;
         Ok(ticket)
@@ -460,6 +495,7 @@ impl Files {
         let enabled = self.pending.is_none() && !inserting && s.loading.is_none() && !self.closing;
         let mut action = None;
         let mut beat = None;
+        let mut song = None;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
             ui.spacing_mut().button_padding = egui::vec2(8., 3.);
@@ -496,6 +532,7 @@ impl Files {
                     }
                 });
                 beat = self.genres.menu(ui);
+                song = self.writer.menu(ui);
                 if ui.button("Сохранить").clicked() {
                     action = Some(0);
                 }
@@ -597,6 +634,12 @@ impl Files {
             )
             .on_hover_text(&self.message);
         });
+        if let Some(req) = song
+            && enabled
+            && let Err(e) = self.song(s, req)
+        {
+            self.fail(e);
+        }
         if let Some(req) = beat
             && enabled
             && let Err(e) = self.genre(s, req)

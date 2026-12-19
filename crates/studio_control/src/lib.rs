@@ -1,7 +1,9 @@
 //! Local control plane shared by the GUI, terminal and stdio MCP clients.
 #![forbid(unsafe_code)]
 mod genre;
+mod song;
 pub use genre::{Beat, Genre, GenreProject};
+pub use song::{Song, SongProject, Style, Voice};
 mod ipc;
 mod mcp;
 mod profiles;
@@ -322,6 +324,8 @@ pub enum Command {
     Dequeue(Ticket),
     /// Preview or create an editable genre project without model weights.
     Genre(GenreProject),
+    /// Plan or create a multitrack song with optional neural melody and vocals.
+    Song(SongProject),
     /// Read or edit one vocal note, or detect a new part on a Playlist WAV.
     Vocal(Vocal),
     /// Preview a shared instrument timing edit using the Playlist vocal as the clock.

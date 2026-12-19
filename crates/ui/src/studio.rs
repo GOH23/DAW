@@ -130,6 +130,13 @@ impl Studio {
         let s = &mut self.sampler;
         let engine = s.engine.as_ref().filter(|e| !e.failed());
         match command {
+            Command::Song(req) => {
+                ensure!(
+                    !req.open || !self.inserts.busy(),
+                    "Дождитесь загрузки клипа"
+                );
+                return self.files.song(s, req);
+            }
             Command::Genre(req) => {
                 ensure!(
                     !req.open || !self.inserts.busy(),

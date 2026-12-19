@@ -1,6 +1,6 @@
 //! Editable pattern templates. Every voice is a normal sampler channel and
 //! repeating a bar links its PatternId, just like repeating it in Playlist.
-mod sound;
+pub(super) mod sound;
 use super::{BAR_TICKS, ChannelRack, Mode};
 use Genre::*;
 use anyhow::{Result, ensure};

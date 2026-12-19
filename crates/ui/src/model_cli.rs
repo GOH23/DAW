@@ -1,5 +1,5 @@
 use anyhow::Result;
-use native_audio::{MODELS, Request, find};
+use native_audio::{MODELS, Request, find, singer};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub enum Action {
     /// Show local weights and the supported catalog.
     List,
-    /// Fetch the selected weights, or import a matching local file.
+    /// Download weights or import a local file. For chiaki, --file is the extracted Chiaki folder.
     Install {
         id: String,
         #[arg(long)]
@@ -72,7 +72,20 @@ pub fn execute(action: Action) -> Result<()> {
                 "engine": if m.native_rust() { "Rust" } else { "audio.cpp" },
                 "file": m.path(&home), "sha256": m.sha256, "license": m.license()
             })).collect::<Vec<_>>();
-            json!({"runtime":native_audio::library_path()?.is_file(),"models":models})
+            json!({"runtime":native_audio::library_path()?.is_file(),"models":models,
+                "singer":{"id":"chiaki","version":"1.8.1","available":singer::available(&home),
+                "runtime":singer::runtime()?.is_file(),"source":"https://chiaki.ch/en/character/chiaki"}})
+        }
+        Action::Install { id, file } if id == "chiaki" => {
+            let source = file.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Укажите распакованный банк CHiAKi 1.8.1 через --file /path/to/Chiaki"
+                )
+            })?;
+            json!({"directory":singer::install(&home,&source)?,"runtime":singer::runtime()?.is_file()})
+        }
+        Action::Verify { id } if id == "chiaki" => {
+            json!({"directory":singer::verify(&home)?,"runtime":singer::runtime()?.is_file()})
         }
         Action::Install { id, file } => {
             let m = find(&id)?;

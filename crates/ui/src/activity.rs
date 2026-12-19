@@ -52,6 +52,18 @@ pub fn describe(command: &Command) -> (&'static str, String) {
             format!("Вокал {} · инструменты {:?}", req.vocal, req.targets),
         ),
         Command::ApplyFollow(req) => ("Применение ритма", format!("Версия {}", req.id)),
+        Command::Song(req) => (
+            "Песня",
+            format!(
+                "{} · {}",
+                req.song.style.name(),
+                if req.create {
+                    "Создание"
+                } else {
+                    "План"
+                }
+            ),
+        ),
         Command::Genre(req) => (
             "Жанры",
             format!(

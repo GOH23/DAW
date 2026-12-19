@@ -145,6 +145,18 @@ impl ChannelRack {
         {
             return id;
         }
+        self.keep_distinct_audio(name, wave, clip)
+    }
+
+    /// The unedited take may share its PCM buffer with the original, but its
+    /// arrangement identity must stay independent for edits and undo.
+    pub(super) fn keep_distinct_audio(
+        &mut self,
+        name: String,
+        wave: Waveform,
+        clip: Clip,
+    ) -> AssetId {
+        let a = &mut self.arrangement;
         a.next_audio += 1;
         let id = AssetId((1 << 63) | a.next_audio);
         a.assets.insert(id, clip);
