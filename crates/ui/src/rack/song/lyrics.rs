@@ -1,7 +1,7 @@
 //! Original example lines. A space separates sung units, not written words.
 //! The caller can supply a replacement libretto without touching the model.
 use super::{Style, Voice};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use native_audio::{
     audio::singing::{Score, Unit},
     singer::pickup,
@@ -15,6 +15,7 @@ pub fn language(v: Voice) -> &'static str {
         Voice::El => "es",
     }
 }
+#[cfg(test)]
 pub fn example(v: Voice) -> &'static str {
     match v {
         Voice::Ja => {
@@ -60,118 +61,6 @@ Till=t-ih-l the=dh-ah day=d-ey light=l-ay-t comes=k-ah-m-z"
     }
 }
 
-fn timing(n: usize) -> &'static [u64] {
-    match n {
-        4 => &[2, 6, 16, 20],
-        5 => &[2, 6, 12, 16, 22],
-        6 => &[2, 5, 8, 14, 18, 22],
-        7 => &[2, 5, 8, 12, 16, 19, 22],
-        8 => &[2, 4, 7, 10, 14, 16, 19, 23],
-        9 => &[2, 4, 6, 8, 11, 14, 16, 19, 22],
-        _ => &[2, 4, 6, 8, 10, 13, 16, 18, 20, 23],
-    }
-}
-
-// Degrees of natural minor. Each phrase crosses one harmonic boundary.
-const CURVES: [[usize; 10]; 8] = [
-    [2, 3, 4, 3, 2, 1, 2, 4, 3, 2],
-    [1, 2, 4, 5, 4, 3, 1, 2, 3, 1],
-    [2, 4, 5, 4, 3, 5, 4, 3, 2, 4],
-    [3, 4, 5, 6, 7, 6, 4, 5, 6, 7],
-    [7, 6, 4, 5, 4, 2, 3, 5, 4, 2],
-    [2, 4, 4, 5, 4, 3, 2, 1, 3, 1],
-    [4, 5, 7, 8, 7, 6, 5, 7, 6, 4],
-    [5, 4, 3, 2, 1, 2, 1, 0, 1, 0],
-];
-
-pub fn scores(style: Style, voice: Voice, text: &str, bpm: u16, root: u8) -> Result<Vec<Score>> {
-    ensure!(text.len() <= 8192, "Слишком длинная партитура");
-    let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    ensure!(
-        lines.len() == 8,
-        "Нужно 8 строк · 4 для куплета и 4 для припева"
-    );
-    let mut scores = Vec::new();
-    for (i, line) in lines.into_iter().enumerate() {
-        let words: Vec<_> = line.split_whitespace().collect();
-        let n = words.len();
-        ensure!(
-            (4..=10).contains(&n),
-            "Строка {} · нужно 4–10 слогов",
-            i + 1
-        );
-        let chant = style == Style::CinematicPhonk && matches!(i, 4 | 6) && n == 6;
-        let steps = if chant {
-            &[2, 4, 6, 18, 20, 22]
-        } else {
-            timing(n)
-        };
-        let mut units = Vec::new();
-        for (j, word) in words.iter().enumerate() {
-            let (word, manual) = word
-                .split_once('@')
-                .map_or((*word, None), |(w, n)| (w, Some(n)));
-            let (label, phones) = word
-                .split_once('=')
-                .context("Запись слога · текст=фонемы")?;
-            ensure!(
-                !label.is_empty() && label.len() <= 48 && phones.len() <= 32,
-                "Проверьте слог в строке {}",
-                i + 1
-            );
-            let (_, pickup_ms) = pickup(phones, language(voice))?;
-            let degree = if chant {
-                [2, 4, 4, 3, 5, if i == 4 { 3 } else { 7 }][j]
-            } else if j == n - 1 {
-                CURVES[i][9]
-            } else {
-                CURVES[i][j]
-            };
-            let key = root + [0, 2, 3, 5, 7, 8, 10, 12, 14][degree];
-            let end = if chant && j == 2 {
-                10
-            } else {
-                steps
-                    .get(j + 1)
-                    .copied()
-                    .unwrap_or(if i == 3 || i == 7 { 28 } else { 30 })
-            };
-            let (key, start, end) = if let Some(spec) = manual {
-                let values: Vec<_> = spec.split(',').collect();
-                ensure!(
-                    values.len() == 3,
-                    "Укажите @MIDI,начало,конец в строке {}",
-                    i + 1
-                );
-                (
-                    values[0].parse::<u8>()?,
-                    values[1].parse::<u64>()?,
-                    values[2].parse::<u64>()?,
-                )
-            } else {
-                (key, steps[j], end)
-            };
-            ensure!(
-                (42..=84).contains(&key) && start >= 1 && start < end && end <= 32,
-                "Проверьте ноту {label} в строке {}",
-                i + 1
-            );
-            units.push(Unit {
-                start: start * 240,
-                length: (end - start) * 240,
-                key,
-                text: label.into(),
-                phones: phones.into(),
-                pickup_ms,
-            });
-        }
-        let score = Score::annotated(bpm.into(), units);
-        score.validate((44100. * 480. / bpm as f64).round() as usize, 44100)?;
-        scores.push(score);
-    }
-    Ok(scores)
-}
-
 /// Below the lead, sing the scale's third (or an octave for the chant).
 /// Preserve every consonant and note boundary and ask the singer for a fresh take.
 pub(super) fn harmony(lead: &Score, root: u8, style: Style) -> Score {
@@ -190,4 +79,108 @@ pub(super) fn harmony(lead: &Score, root: u8, style: Style) -> Score {
         };
     }
     Score::annotated(lead.bpm, units)
+}
+
+use super::{
+    form::{Dice, Measure},
+    words::Syllable,
+};
+
+/// Scale degrees may go below zero for pickup notes.
+pub(super) fn interval(degree: i32) -> i32 {
+    12 * degree.div_euclid(7) + [0, 2, 3, 5, 7, 8, 10][degree.rem_euclid(7) as usize]
+}
+
+pub(super) fn sing(
+    words: &[Syllable],
+    bars: &[Measure],
+    root: u8,
+    bpm: u16,
+    voice: Voice,
+    seed: u32,
+    style: Style,
+) -> Result<Score> {
+    let mut rng = Dice(seed);
+    let span = bars.len() as u64 * 16;
+    let n = words.len();
+    let mut lengths = vec![2u64; n];
+    let mut start = if n > 13 { 1 } else { 2 };
+    let mut available = span.saturating_sub(start + 2 + n as u64 * 2);
+    // Leave room for breathing. Give stress, cadences and long vowels priority.
+    let mut weights = vec![];
+    for (i, w) in words.iter().enumerate() {
+        let weight = if i + 1 == n {
+            6
+        } else if w.accent {
+            5
+        } else {
+            1 + rng.draw(3)
+        };
+        weights.extend(std::iter::repeat_n(i, weight as usize));
+    }
+    while available > 0 {
+        let i = weights[rng.draw(weights.len() as u32) as usize];
+        lengths[i] += 1;
+        available -= 1;
+    }
+    let mut units = Vec::new();
+    let mut last = 2;
+    for (i, w) in words.iter().enumerate() {
+        let (key, on, end) = if let Some(spec) = w.manual {
+            spec
+        } else {
+            ensure!(start < span, "Задайте время всех слогов длинной фразы");
+            let m = &bars[start as usize / 16];
+            let anchored = i == 0 || i + 1 == n || start % 4 == 0 || w.accent;
+            let peak = (m.energy as i32 / 24) + if style == Style::CinematicPhonk { 2 } else { 1 };
+            let rise = (std::f32::consts::PI * (i as f32 + 0.5) / n as f32).sin();
+            let target = peak + (rise * 2.7).round() as i32 + i32::from(w.accent) - 1;
+            let mut best = (i32::MIN, 0);
+            for degree in -1i32..=9 {
+                let chord = matches!((degree - m.degree).rem_euclid(7), 0 | 2 | 4);
+                let travel = (degree - last).abs();
+                let mut rank = rng.draw(21) as i32 - 5 * (degree - target).abs() - travel * 2;
+                if anchored && chord {
+                    rank += 24;
+                }
+                if travel > 4 {
+                    rank -= 18;
+                }
+                if degree == last && i > 0 {
+                    rank -= 9;
+                }
+                if i + 1 == n && (degree - m.degree).rem_euclid(7) == 0 {
+                    rank += 10;
+                }
+                if rank > best.0 {
+                    best = (rank, degree);
+                }
+            }
+            last = best.1;
+            let end = start + lengths[i];
+            (u8::try_from(i32::from(root) + interval(last))?, start, end)
+        };
+        ensure!(
+            end <= span && on < end,
+            "Слог {} выходит за границы фразы",
+            w.text
+        );
+        let (_, pickup_ms) = pickup(&w.phones, language(voice))?;
+        units.push(Unit {
+            start: on * 240,
+            length: (end - on) * 240,
+            key,
+            text: w.text.clone(),
+            phones: w.phones.clone(),
+            pickup_ms,
+        });
+        start = end;
+    }
+    let score = Score::annotated(bpm.into(), units);
+    score.validate(
+        (44100. * span as f64 * 15. / bpm as f64).round() as usize,
+        44100,
+    )?;
+    native_audio::singer::validate_timing(&score, language(voice))?;
+    Ok(score)
 }

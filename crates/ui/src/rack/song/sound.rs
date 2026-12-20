@@ -71,7 +71,11 @@ pub(super) fn sample(
         0.154,
         0.22,
         beat * 1.35,
-        beat * 2.7,
+        if style == CinematicPhonk {
+            beat * 0.52
+        } else {
+            beat * 2.7
+        },
         beat * 1.32,
         beat * 5.2,
     ][i];
@@ -102,7 +106,15 @@ pub(super) fn sample(
                     };
                     let body = sin(base * t + 2.23 * (1. - d(0.019)) + 0.46 * (1. - d(0.002)));
                     let click = if style == Lofi { filtered } else { x };
-                    0.72 * (1.63 * body * d(tail) + 0.48 * click * d(0.006)).tanh()
+                    if style == CinematicPhonk {
+                        let smack = 0.56 * high
+                            + 0.38 * sin(167. * t + 1.24 * (1. - d(0.005)))
+                            + 0.27 * sin(96. * t);
+                        0.88 * (2.08 * (body + 0.21 * sin(94. * t)) * d(0.129) + smack * d(0.026))
+                            .tanh()
+                    } else {
+                        0.72 * (1.63 * body * d(tail) + 0.48 * click * d(0.006)).tanh()
+                    }
                 }
                 1 => {
                     let body = sin(187. * t + 0.93 * (1. - d(0.012))) + 0.45 * sin(328. * t);
@@ -131,6 +143,12 @@ pub(super) fn sample(
                         * d(if style == LiquidDnb { 0.054 } else { 0.033 })
                 }
                 3 => match style {
+                    CinematicPhonk => {
+                        0.62 * (sin(149. * t + 1.9 * (1. - d(0.015)))
+                            + 0.4 * sin(238. * t)
+                            + high * d(0.012))
+                            * d(0.061)
+                    }
                     Synthwave => 0.43 * sin(111. * t + 3.1 * (1. - d(0.042))) * d(0.088),
                     LiquidDnb => 0.54 * (filtered + 0.39 * x) * d(0.038),
                     _ => 0.36 * (sin(517. * t) + 0.43 * sin(887. * t) + x) * d(0.032),
@@ -157,10 +175,13 @@ pub(super) fn sample(
                 }
                 5 => match style {
                     CinematicPhonk => {
-                        0.137
-                            * (saw(p, 8) + 0.3 * saw(0.5 * pitch, 6))
-                            * d(beat * 0.57)
-                            * (1. - d(0.022))
+                        let brass = pitch * (1. + 0.005 * side) - 0.25 * (1. - d(0.015));
+                        let section = 0.65 * saw(brass, 11)
+                            + 0.48 * saw(pitch * 1.993 + side * 0.21, 7)
+                            + 0.34 * saw(pitch * 0.503 - side * 0.19, 7)
+                            + 0.23 * sin(brass * 3.);
+                        let gate = (1. - d(0.009)) * (1. - ((t / beat - 0.28) * 6.).clamp(0., 1.));
+                        0.203 * (section * 1.29).tanh() * gate * (0.78 + 0.33 * d(0.058))
                     }
                     Synthwave => 0.084 * (saw(p, 5) + 0.54 * saw(pitch, 4)) * d(beat * 1.24),
                     _ => {
@@ -197,11 +218,21 @@ pub(super) fn sample(
                 _ => {
                     let slow = 0.11 * sin(t * 0.54 + side * 0.25);
                     let swell = (1. - d(0.19)) * d(beat * 5.);
-                    0.063
-                        * (saw(p * 0.5 + slow, 5)
-                            + 0.62 * sin(pitch + slow)
-                            + 0.39 * saw(p * 1.003, 4))
-                        * swell
+                    if style == CinematicPhonk {
+                        let bow = 0.041 * sin(5.1 * t + side * 0.31);
+                        let ensemble = 0.52 * saw(p * 0.5 + slow, 7)
+                            + 0.51 * saw(p + bow, 8)
+                            + 0.43 * saw(pitch * 0.996 + 0.2 * side, 6)
+                            + 0.31 * saw(1.997 * p + bow + 0.23, 5);
+                        let pump = (1. - 0.45 * decay(t % beat, 0.077)).max(0.5);
+                        0.115 * ensemble * swell * pump
+                    } else {
+                        0.063
+                            * (saw(p * 0.5 + slow, 5)
+                                + 0.62 * sin(pitch + slow)
+                                + 0.39 * saw(p * 1.003, 4))
+                            * swell
+                    }
                 }
             };
             pcm.push(v * fade);

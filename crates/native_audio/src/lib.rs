@@ -4,12 +4,13 @@ mod catalog;
 mod generation;
 mod gguf;
 pub mod singer;
+pub mod writer;
 pub use generation::Generation;
 mod melody;
-pub use melody::motif;
+pub use melody::{composition, motif};
 
 use anyhow::{Context, Result, bail, ensure};
-pub use catalog::{MODELS, Model, find};
+pub use catalog::{CMUDICT, MODELS, Model, find};
 pub use gguf::library_path;
 use serde::{Deserialize, Serialize};
 use std::{

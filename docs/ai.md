@@ -140,7 +140,7 @@
 | `daw_dequeue` | `daw ctl dequeue 3` | Отменить задание по номеру |
 | `daw_tempo` | `daw ctl tempo 174.2` | Установить темп проекта от 20 до 300 BPM |
 | `daw_place` | `daw ctl place --name "mix.wav" --bar 3 --beat 2 --tick 240 --gain-db -9 --insert 4` | Добавить клип на новую дорожку |
-| `daw_song` | `daw ctl song liquid-dnb --voice ja --harmony` | [План, партитура и создание песни с раздельными партиями](song.md) |
+| `daw_song` | `daw ctl song liquid-dnb --voice ja --lyrics "そらをとべ"` | [План, партитура и создание песни с раздельными партиями](song.md) |
 | `daw_genre` | `daw ctl genre montagem --bars 16` | Посмотреть план или создать новый проект из паттернов |
 | `daw_vocal` | `daw ctl vocal --lane 1 --start-ticks 7680 --note 61 --show` | Открыть вокальную ноту, прочитать разметку или применить правку |
 | `daw_follow` | `daw ctl follow --vocal 1 --targets 3,4,7` | Подготовить привязку инструментов к голосу в открытом проекте |

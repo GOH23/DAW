@@ -77,7 +77,21 @@ pub fn motif(home: &Path, seed: u32) -> Result<[Option<u8>; 16]> {
     Ok(sequence(&path, seed)?.map(|e| (e >= 2).then_some((e + 46) as u8)))
 }
 
+pub fn composition(home: &Path, seed: u32, bars: u32) -> Result<Vec<Option<u8>>> {
+    ensure!(
+        (1..=512).contains(&bars),
+        "Неверное число тактов Melody RNN"
+    );
+    let path = crate::find("melody")?.verify(home, &mut |_| Ok(()))?;
+    Ok(events(&path, seed, bars as usize * 16)?
+        .into_iter()
+        .map(|e| (e >= 2).then_some((e + 46) as u8))
+        .collect())
+}
 fn sequence(path: &Path, seed: u32) -> Result<[usize; 16]> {
+    Ok(events(path, seed, 16)?.try_into().unwrap())
+}
+fn events(path: &Path, seed: u32, count: usize) -> Result<Vec<usize>> {
     let bytes = std::fs::read(path)?;
     ensure!(bytes.len() == 12_988_568, "Ожидался checkpoint basic_rnn");
     let weights: Vec<_> = bytes
@@ -94,10 +108,10 @@ fn sequence(path: &Path, seed: u32) -> Result<[usize; 16]> {
     let mut first = Cell::new(w0, b0);
     let mut second = Cell::new(w1, b1);
     // MelodyConverter labels 0 = sustain, 1 = release, 2..37 = MIDI 48..83.
-    let mut events = [0usize; 16];
+    let mut events = vec![0usize; count];
     events[0] = 14;
     let mut seed = u64::from(seed);
-    for step in 1..16 {
+    for step in 1..count {
         let mut input = [0.; VOCAB];
         input[events[step - 1]] = 1.;
         let hidden = second.step(first.step(&input));

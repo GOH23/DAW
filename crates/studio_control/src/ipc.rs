@@ -21,6 +21,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+const REQUEST_BYTES: usize = 128 * 1024;
+const REPLY_BYTES: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const DISCONNECTED: &str = "Откройте DAW и включите управление MCP / CLI";
 type Reply = Result<Value, String>;
@@ -92,11 +94,11 @@ impl Remote {
                         tasks.spawn(async move {
                             // Existing CLI frames carry the command. A null command
                             // switches the same authenticated pipe to MCP JSON-RPC.
-                            let Ok(Ok((key,command))) = timeout(TIMEOUT,read::<(String,Option<Command>)>(&mut conn)).await else {return};
+                            let Ok(Ok((key,command))) = timeout(TIMEOUT,read::<(String,Option<Command>)>(&mut conn,REQUEST_BYTES)).await else {return};
                             if key != token {return}
                             if let Some(command)=command {
                                 let result=submit(&queue,"CLI".into(), command).await;
-                                let _=timeout(TIMEOUT,write(&mut conn,&result)).await;
+                                let _=timeout(TIMEOUT,write(&mut conn,&result,REPLY_BYTES)).await;
                             } else {
                                 let _=super::mcp::host(conn,queue,clients).await;
                             }
@@ -142,14 +144,14 @@ pub(crate) async fn connect(path: PathBuf, command: Option<Command>) -> Result<S
     let mut conn = Stream::connect(name.to_ns_name::<GenericNamespaced>()?)
         .await
         .context(DISCONNECTED)?;
-    write(&mut conn, &(token, command)).await?;
+    write(&mut conn, &(token, command), REQUEST_BYTES).await?;
     Ok(conn)
 }
 
 async fn request(path: PathBuf, command: Command) -> Result<Value> {
     let exchange = async {
         let mut conn = connect(path, Some(command)).await?;
-        let reply: Reply = read(&mut conn).await?;
+        let reply: Reply = read(&mut conn, REPLY_BYTES).await?;
         reply.map_err(anyhow::Error::msg)
     };
     timeout(TIMEOUT, exchange)
@@ -157,17 +159,17 @@ async fn request(path: PathBuf, command: Command) -> Result<Value> {
         .context("DAW не ответила за 5 секунд")?
 }
 
-async fn read<T: DeserializeOwned>(stream: &mut Stream) -> Result<T> {
+async fn read<T: DeserializeOwned>(stream: &mut Stream, limit: usize) -> Result<T> {
     let size = stream.read_u32().await? as usize;
-    ensure!(size <= 128 * 1024, "Сообщение DAW слишком большое");
+    ensure!(size <= limit, "Сообщение DAW слишком большое");
     let mut buffer = vec![0; size];
     stream.read_exact(&mut buffer).await?;
     Ok(serde_json::from_slice(&buffer)?)
 }
 
-async fn write(stream: &mut Stream, value: &impl Serialize) -> Result<()> {
+async fn write(stream: &mut Stream, value: &impl Serialize, limit: usize) -> Result<()> {
     let data = serde_json::to_vec(value)?;
-    ensure!(data.len() <= 128 * 1024, "Сообщение DAW слишком большое");
+    ensure!(data.len() <= limit, "Сообщение DAW слишком большое");
     stream.write_u32(data.len() as u32).await?;
     stream.write_all(&data).await?;
     stream.flush().await?;

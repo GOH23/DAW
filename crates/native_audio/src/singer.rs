@@ -101,6 +101,28 @@ pub fn pickup(symbol: &str, language: &str) -> Result<(usize, u16)> {
     Ok((i, if i > 1 { (ms * 3 / 4).min(155) } else { ms }))
 }
 
+/// Run the same frame allocation on the preview, without loading model weights.
+pub fn validate_timing(score: &Score, language: &str) -> Result<()> {
+    let mut phones = Dictionary::from([("SP".to_owned(), 1), ("AP".to_owned(), 2)]);
+    for note in &score.notes {
+        for p in note.phones.split('-') {
+            let key = if matches!(p, "hh" | "cl") {
+                p.to_owned()
+            } else {
+                format!("{language}/{p}")
+            };
+            phones.insert(key, 3);
+        }
+    }
+    Timeline::new(
+        score,
+        language,
+        &phones,
+        &Dictionary::from([(language.to_owned(), 1)]),
+    )?;
+    Ok(())
+}
+
 struct Timeline {
     tokens: Vec<i64>,
     languages: Vec<i64>,
@@ -244,13 +266,22 @@ fn contour(t: &Timeline, raw: &mut [f32], express: f32, seed: u32) -> Vec<f32> {
             let phase = (seed % 43) as f32 * 0.19 + j as f32 * 1.53;
             let edge = (sec / 0.119).min(1.).min((end - i) as f32 / 4.);
             let weight = (0.38 + 0.6 * edge) * (0.55 + 0.69 * express);
-            let depth = ((sec - 0.18) / 0.24).clamp(0., 1.);
+            let depth = ((sec - 0.15 - 0.05 * phase.cos()) / 0.26).clamp(0., 1.);
+            let tail = (u - 0.74).max(0.) / 0.26;
+            let glide = if j + 1 < t.anchors.len() {
+                let next = t.pitches[j + 2];
+                (next - key).clamp(-2., 2.) * 0.24 * tail * tail
+            } else {
+                -0.32 * tail * tail
+            };
             let vib = (sec * (33.2 + phase.sin() * 1.7) + phase).sin() * depth;
             let delta = (raw[i] - key).clamp(-1.72, 1.58) * weight;
             raw[i] = key
                 + delta
-                + express * (0.235 * vib + 0.13 * (u * 5.7).sin() - 0.31 * (-sec / 0.033).exp());
-            shape[i] = express * ((3.87 * u + 0.22).sin() - 0.24 + 0.21 * phase.sin());
+                + express
+                    * (0.208 * vib + glide + 0.13 * (u * 5.7).sin() - 0.31 * (-sec / 0.033).exp());
+            let arc = (std::f32::consts::PI * (j as f32 + u) / t.anchors.len() as f32).sin();
+            shape[i] = express * ((3.87 * u + 0.22).sin() - 0.5 + 0.21 * phase.sin() + 0.52 * arc);
         }
     }
     for _ in 0..2 {

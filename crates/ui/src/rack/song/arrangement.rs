@@ -1,287 +1,264 @@
-use super::BAR_TICKS;
-use super::{Plan, Style::*};
+//! Compose a groove, harmony voicing and answers to the vocal for each measure.
+use super::{BAR_TICKS, Plan, Style::*, form::Dice, lyrics::interval};
 use project_model::{ChannelId, Note, STEP_TICKS};
 
 impl Plan {
-    pub(super) fn section(&self, bar: u32) -> &'static str {
-        match bar {
-            0..=3 => "intro",
-            4..=11 => "verse",
-            12..=15 => "build",
-            16..=23 => "chorus",
-            24..=27 => "bridge",
-            28..=31 if self.bars == 32 => "reprise",
-            32..=39 if self.bars == 64 => "verse",
-            40..=43 if self.bars == 64 => "bridge",
-            44..=47 if self.bars == 64 => "build",
-            48..=61 if self.bars == 64 => "chorus",
-            32..=39 if self.bars == 48 => "chorus",
-            _ if bar >= self.bars - 2 => "outro",
-            _ => "instrumental",
-        }
-    }
     pub(super) fn notes(
         &self,
         bar: u32,
         ids: [ChannelId; 8],
-        singing: bool,
-        motif: Option<&[Option<u8>; 16]>,
+        motif: Option<&[Option<u8>]>,
     ) -> [Vec<Note>; 6] {
         let mut parts: [Vec<Note>; 6] = Default::default();
-        let style = self.style;
-        let section = self.section(bar);
-        let intro = section == "intro";
-        let verse = section == "verse";
-        let bridge = section == "bridge";
-        let build = section == "build";
+        let m = &self.form.measures[bar as usize];
         let last = bar + 1 == self.bars;
-        let quiet = bridge || intro || last;
-        let drop = !(quiet || verse || build);
-        let turn = bar % 4 == 3;
-        let m = (bar % 4) as usize;
-        let mut hit = |i: usize, step: u64, key: i32, velocity: u8, len: u64| {
-            if (build || intro) && turn && step >= 14 || last && step >= 9 {
+        let fill = m.remaining == 1 && !last;
+        let mut variation = Dice(self.backing_seed.wrapping_add(bar.wrapping_mul(67)));
+        let mut groove =
+            Dice((m.groove ^ self.backing_seed ^ self.seed).wrapping_add((m.local % 2) * 37));
+        let style = self.style;
+        let energy = m.energy as u32;
+        let swing = match style {
+            Lofi => 39 + groove.draw(26),
+            CinematicPhonk => groove.draw(23),
+            LiquidDnb => groove.draw(17),
+            Synthwave => 0,
+        };
+        let mut hit = |i: usize, step: u32, key: i32, velocity: i32, length: u64| {
+            let lane = [0, 0, 1, 1, 2, 3, 4, 5][i];
+            if m.layers & (1 << lane) == 0 || (last && step >= 10 && i != 5 && i != 7) {
                 return;
             }
-            let late = if style == Lofi {
-                (step % 2) * 52 + if i == 1 { 16 } else { 0 }
-            } else {
-                0
-            };
-            let start = step * STEP_TICKS + late;
-            parts[[0, 0, 1, 1, 2, 3, 4, 5][i]].push(Note {
+            let late = swing * (step % 2) + if i == 1 && style == Lofi { 17 } else { 0 };
+            let start = step as u64 * STEP_TICKS + late as u64;
+            parts[lane].push(Note {
                 channel: ids[i],
-                key: key as u8,
+                key: key.clamp(0, 127) as u8,
                 start,
-                velocity,
-                length: (len * STEP_TICKS).min(BAR_TICKS - start),
+                length: (length * STEP_TICKS).min(BAR_TICKS - start),
+                velocity: velocity.clamp(1, 124) as u8,
             });
         };
-        let kicks: &[u64] = match style {
-            CinematicPhonk if drop => &[0, 3, 6, 8, 11, 14],
-            CinematicPhonk => &[0, 6, 8, 11],
-            LiquidDnb if m % 2 == 1 => &[0, 7, 10],
-            LiquidDnb => &[0, 10],
-            Synthwave => &[0, 4, 8, 12],
-            Lofi if m % 2 == 1 => &[0, 3, 7, 10],
-            Lofi => &[0, 6, 9],
-        };
-        if !quiet {
-            for &s in kicks {
-                hit(0, s, 60, if s % 4 == 0 { 105 } else { 85 }, 1);
-            }
-            for s in [4, 12] {
-                if !build || !turn {
-                    hit(1, s, 60, if style == Lofi { 68 } else { 79 }, 1);
-                }
-            }
-            if style == LiquidDnb {
-                for s in [2, 5, 7, 9, 13, 15] {
-                    hit(3, s, 60, if s == 7 { 69 } else { 40 }, 1);
-                }
-                for s in [3, 11] {
-                    hit(1, s, 63, 29, 1);
-                }
-            } else if style == CinematicPhonk {
-                for s in [3, 6, 10, 14] {
-                    hit(3, s, 57, 62, 1);
-                }
-            } else if turn {
-                for (s, k) in [(10, 67), (13, 60), (15, 55)] {
-                    hit(3, s, k, 73, 1);
-                }
-            }
-            if turn && build {
-                for s in [0, 4, 6, 8, 10, 11, 12, 13] {
-                    hit(1, s, 60, 43 + s as u8 * 4, 1);
-                }
-            } else if turn && drop {
-                hit(1, 14, 62, 57, 1);
-                hit(1, 15, 62, 45, 1);
-            }
-        } else if bridge || last {
-            hit(0, 0, 60, 84, 1);
-        }
-        if !last && (!quiet || m > 1) {
-            for s in 0..16 {
-                if s % 2 == 0
-                    || (!quiet
-                        && (style == Lofi || (turn && s > 9) || (style == LiquidDnb && s % 4 == 1)))
-                {
-                    let v = match s % 4 {
-                        2 => 78,
-                        0 => 49,
-                        _ => 34,
-                    };
-                    hit(
-                        2,
-                        s,
-                        if s % 4 == 2 { 58 } else { 62 },
-                        if quiet { v / 2 } else { v },
-                        1,
-                    );
-                }
-            }
-        }
-        let root = i32::from(self.root);
-        // Chord roots and quality in natural minor. Breakdowns use the relative major.
-        let (offset, minor) = if last {
-            (0, true)
-        } else if bridge {
-            [(3, false), (-2, false), (-4, false), (-5, true)][m]
-        } else {
-            (match style {
-                Lofi => [(0, true), (-5, true), (-4, false), (-2, false)],
-                Synthwave => [(0, true), (-4, false), (3, false), (-2, false)],
-                CinematicPhonk => [(0, true), (-4, false), (-5, true), (-2, false)],
-                LiquidDnb => [(-4, false), (-2, false), (0, true), (3, false)],
-            })[m]
-        };
-        let base = root + offset;
-        let third = if minor { 3 } else { 4 };
-        let chord = [
-            base,
-            base + third,
-            base + 7,
-            base + if style == Lofi {
-                if minor || offset == -2 { 10 } else { 11 }
+        let vocal = |s: u32| m.vowels & (1 << s) != 0;
+        let snare = |s: u32| {
+            if style == CinematicPhonk && m.groove % 3 == 1 {
+                s == 8
             } else {
-                12
-            },
-        ];
-        if !intro || bar == 3 {
-            let bass: &[u64] = match style {
-                _ if quiet => &[0, 8],
-                CinematicPhonk => &[0, 6, 11],
-                LiquidDnb => &[0, 5, 10, 14],
-                Synthwave => &[0, 2, 4, 6, 8, 10, 12, 14],
-                Lofi => &[0, 6, 10],
-            };
-            for &s in bass {
-                let jump = if style == Synthwave && s % 8 == 6 {
-                    12
-                } else if s >= 10 && m == 1 {
-                    7
-                } else {
-                    0
-                };
-                let level = if quiet {
-                    59
-                } else if style == Synthwave {
-                    82
-                } else {
-                    92
-                };
-                hit(4, s, base + jump, level, 4);
+                s % 8 == 4
             }
-        }
-        for (j, &k) in chord.iter().enumerate() {
-            hit(
-                7,
-                0,
-                k,
-                if quiet {
-                    86
-                } else if drop {
-                    80
-                } else {
-                    61
-                },
-                16,
-            );
-            let stabs: &[u64] = match style {
-                _ if last => &[0],
-                CinematicPhonk if drop => &[0, 6, 11],
-                Lofi => {
-                    if m.is_multiple_of(2) {
-                        &[0, 7, 12]
+        };
+        let mut kicks = 0u16;
+        // Score candidate onsets by pulse, anticipation, style and sung stress.
+        // Keep a groove's main accents stable and vary the quiet subdivisions.
+        for s in 0u32..16 {
+            let beat = s % 4 == 0;
+            let threshold = match style {
+                CinematicPhonk if beat => {
+                    if energy > 62 {
+                        101
                     } else {
-                        &[2, 9]
+                        63
                     }
                 }
-                LiquidDnb => &[0, 10],
-                _ => &[0, 8],
+                Synthwave if beat => 95,
+                LiquidDnb if s == 10 => 104,
+                LiquidDnb if s % 4 == 3 => 14,
+                Lofi if s == 8 || s % 4 == 2 => 34,
+                _ if snare(s) => 0,
+                _ if s % 4 == 3 || s % 4 == 2 => {
+                    if style == CinematicPhonk {
+                        24
+                    } else {
+                        10
+                    }
+                }
+                _ => 4,
             };
-            for &s in stabs {
-                let v = if style == CinematicPhonk && drop {
-                    92
-                } else if singing {
-                    57
-                } else if drop {
-                    73
-                } else {
-                    61
-                };
+            let fixed = groove.draw(100) < threshold;
+            let change = variation.draw(100) < (if vocal(s) { 17 } else { 4 }) && !snare(s);
+            let space = s == 0 || kicks & (1 << (s - 1)) == 0;
+            if space && (s == 0 || fixed || change) && !(fill && s >= 13) {
+                kicks |= 1 << s;
                 hit(
-                    5,
+                    0,
                     s,
-                    if j == 3 && style != Lofi { k - 24 } else { k },
-                    if j == 3 { v / 2 } else { v },
-                    5,
-                );
-            }
-        }
-        if singing && drop && style == CinematicPhonk && !last {
-            for s in [3, 6, 11, 14] {
-                hit(
-                    6,
-                    s,
-                    base + if s == 11 { 19 } else { 12 },
-                    if s == 6 { 62 } else { 41 },
+                    60,
+                    (if beat { 80 } else { 59 }) + energy as i32 / 4,
                     2,
                 );
             }
-        }
-        // Call and response. Leave foreground space around the ends of vocal lines.
-        let active = !singing || (turn && style != CinematicPhonk);
-        if active {
-            let order = if (bar / 4 + self.seed % 2).is_multiple_of(2) {
-                [0, 1, 2, 3, 2, 1, 0, 2]
-            } else {
-                [2, 3, 1, 0, 1, 2, 3, 2]
-            };
-            for (j, &degree) in order.iter().enumerate() {
-                let s = j as u64 * 2;
-                if (singing && s < 12) || (style != Synthwave && ![0, 3, 5, 7].contains(&j)) {
-                    continue;
-                }
-                let key = chord[degree] + if style == Lofi { 0 } else { 12 };
-                if !singing
-                    && !last
-                    && (build || drop)
-                    && let Some(seq) = motif
-                {
-                    // Snap the generated interval to the key. Keep the network's rests and syncopation.
-                    for t in s..s + 2 {
-                        if let Some(note) = seq[t as usize] {
-                            let degree = (i32::from(note) - 60).rem_euclid(12);
-                            let interval = [0, 2, 3, 5, 7, 8, 10, 12]
-                                .into_iter()
-                                .min_by_key(|n| (n - degree).abs())
-                                .unwrap();
-                            hit(
-                                6,
-                                t,
-                                if t == 0 {
-                                    base + 12
-                                } else {
-                                    root + 12 + interval
-                                },
-                                72,
-                                2,
-                            );
-                        }
-                    }
+            if snare(s) && energy > 18 {
+                hit(1, s, 60, 44 + energy as i32 / 3, 2);
+            } else if fill && s >= 10 && s % 2 == 0 {
+                hit(1, s, 60 + (s as i32 - 10) / 2, 34 + (s as i32 - 10) * 6, 1);
+            }
+            let density = match style {
+                LiquidDnb => 35,
+                Lofi => 16,
+                _ => 6,
+            } + energy / 3;
+            if (s % 4 == 2 || beat && energy > 35 || variation.draw(100) < density)
+                && !(fill && s == 15)
+            {
+                let vel = if s % 4 == 2 {
+                    51
+                } else if beat {
+                    36
                 } else {
-                    hit(
-                        6,
-                        s,
-                        if last { root + 12 } else { key },
-                        if singing { 44 } else { 75 },
-                        2,
-                    );
+                    23
+                };
+                hit(
+                    2,
+                    s,
+                    57 + groove.draw(6) as i32,
+                    vel + energy as i32 / 7 + variation.draw(12) as i32,
+                    1,
+                );
+            }
+            if !beat
+                && groove.draw(100)
+                    < if style == LiquidDnb {
+                        44
+                    } else {
+                        13 + energy / 7
+                    }
+            {
+                hit(
+                    3,
+                    s,
+                    56 + groove.draw(11) as i32,
+                    25 + variation.draw(35) as i32,
+                    1,
+                );
+            }
+        }
+        let root = i32::from(self.root);
+        let base = if m.degree > 3 { m.degree - 7 } else { m.degree };
+        let chord = |n: i32| root + interval(base + n);
+        let mut bass_at = None;
+        for s in 0u32..16 {
+            let pulse = style == Synthwave && s.is_multiple_of(2);
+            let sync = kicks & (1 << s) != 0 && (energy > 60 || s.is_multiple_of(2));
+            if (pulse || sync || s == 8 || s == 0)
+                && bass_at.is_none_or(|t| s - t >= if pulse { 2 } else { 3 })
+            {
+                let mut k = chord(0);
+                if s >= 10 && fill && !last {
+                    let next = self.form.measures[bar as usize + 1].degree;
+                    k = root + interval(if next > 3 { next - 7 } else { next });
+                } else if s > 4 && groove.draw(100) < 26 {
+                    k += if style == Synthwave { 12 } else { 7 };
+                }
+                hit(4, s, k, 54 + energy as i32 / 3, 4);
+                bass_at = Some(s);
+            }
+        }
+        let triad = [chord(0), chord(2), chord(4)];
+        let inversion = (m.groove % 3) as usize;
+        let mut stabs = vec![0];
+        for s in 3..15 {
+            let accent = kicks & (1 << s) != 0;
+            if s - stabs.last().copied().unwrap() >= 4
+                && (s == 8 || accent && energy > 60 || variation.draw(100) < energy / 8)
+            {
+                stabs.push(s);
+            }
+        }
+        let fanfare = style == CinematicPhonk && energy >= 69;
+        if fanfare {
+            stabs.clear();
+            for s in 0..16 {
+                let accent = kicks & (1 << s) != 0;
+                let sync = if s % 2 == 0 {
+                    groove.draw(100) < energy - 28
+                } else {
+                    groove.draw(100) < 19
+                };
+                if (accent || sync || s == 0) && !(fill && s >= 13) {
+                    stabs.push(s);
                 }
             }
+        }
+        for (i, &k) in triad.iter().enumerate() {
+            let voiced = if i < inversion { k + 12 } else { k };
+            hit(7, 0, voiced, 56 + energy as i32 / 4, 16);
+            for &s in &stabs {
+                let level = if fanfare {
+                    if s % 4 == 0 { 71 } else { 58 }
+                } else if m.singing {
+                    44
+                } else {
+                    57
+                };
+                hit(
+                    5,
+                    s,
+                    voiced,
+                    level + energy as i32 / 4 - variation.draw(11) as i32,
+                    5,
+                );
+            }
+        }
+        if style == Lofi {
+            hit(5, 0, chord(6), 49, 6);
+        }
+        // Give the singer the foreground. In gaps, answer with the RNN's running
+        // melody or an original broken chord. Strong beats resolve on chord tones.
+        let mut last_lead = None;
+        for s in 0u32..16 {
+            let near = (s.saturating_sub(2)..=(s + 1).min(15)).any(vocal);
+            if m.singing && (near || (m.layers != 16 && s < 9 && energy < 80)) {
+                continue;
+            }
+            if last_lead.is_some_and(|t| s - t < 2) {
+                continue;
+            }
+            let choice = if let Some(notes) = motif {
+                notes[bar as usize * 16 + s as usize].map(|key| {
+                    let target = (i32::from(key) - 60).rem_euclid(12);
+                    (0..=7)
+                        .min_by_key(|&d| (interval(d) - target).abs())
+                        .unwrap()
+                })
+            } else if s == 0 || groove.draw(100) < 20 + energy / 3 {
+                Some((m.degree + 2 * groove.draw(4) as i32).rem_euclid(7))
+            } else {
+                None
+            };
+            if let Some(degree) = choice {
+                let tone = if s % 4 == 0 {
+                    [0, 2, 4]
+                        .map(|d| (m.degree + d) % 7)
+                        .into_iter()
+                        .min_by_key(|v| (v - degree).abs())
+                        .unwrap()
+                } else {
+                    degree
+                };
+                hit(
+                    6,
+                    s,
+                    root + 12 + interval(tone),
+                    if m.singing {
+                        40
+                    } else {
+                        65 + energy as i32 / 8
+                    },
+                    2,
+                );
+                last_lead = Some(s);
+            }
+        }
+        // Keep deliberately sparse sections playable even on a rest in the RNN.
+        if parts.iter().all(Vec::is_empty) {
+            let i = m.layers.trailing_zeros() as usize;
+            parts[i].push(Note {
+                channel: ids[[0, 2, 4, 5, 6, 7][i]],
+                key: root as u8,
+                start: 0,
+                velocity: 48,
+                length: STEP_TICKS,
+            });
         }
         parts
     }

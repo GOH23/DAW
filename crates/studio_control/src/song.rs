@@ -62,7 +62,7 @@ pub struct Song {
     /// Arrangement and instrument palette.
     #[arg(value_enum)]
     pub style: Style,
-    /// Choose 32, 48 or 64 bars. Defaults to 32.
+    /// Optional 1–512 bars. Omit for a form sized to the lyrics.
     #[arg(long)]
     pub bars: Option<u32>,
     /// Override the style tempo. 80–190 BPM.
@@ -71,7 +71,10 @@ pub struct Song {
     /// Motif, key and performance variation.
     #[arg(long)]
     pub seed: Option<u32>,
-    /// Generate the instrumental motif with the installed Melody RNN.
+    /// Change the rhythm and instrumental performance without rewriting the vocal score.
+    #[arg(long)]
+    pub backing_seed: Option<u32>,
+    /// Compose a continuous instrumental melody with the installed Melody RNN.
     #[arg(long)]
     #[serde(default)]
     pub neural: bool,
@@ -82,7 +85,12 @@ pub struct Song {
     #[arg(long, requires = "voice")]
     #[serde(default)]
     pub harmony: bool,
-    /// Eight lines of 4–10 sung syllables, each written as text=phonemes, e.g. night=n-ay-t. Optional @MIDI,start,end in sixteenths per syllable, e.g. night=n-ay-t@64,2,6. Edit preview.score and send as lyrics.
+    /// Optional local model brief. Requires voice. Mutually exclusive with lyrics.
+    #[arg(long, requires = "voice", conflicts_with = "lyrics")]
+    pub brief: Option<String>,
+    /// Original lyrics in ru, Japanese kana, el or en (CMUdict), or phonetic lines like night=n-ay-t@64,2,6.
+    /// Optional section headers like [Chorus energy=95 chords=1,6,3,7 layers=drums,bass,keys,pad harmony=on].
+    /// Omit bars for automatic length. A header such as [Solo bars=4] without lyrics inserts a break.
     #[arg(long)]
     pub lyrics: Option<String>,
     /// Vocal dynamics and vibrato from 0 to 100. Defaults to 68.
@@ -95,6 +103,10 @@ pub struct SongProject {
     #[command(flatten)]
     #[serde(flatten)]
     pub song: Song,
+    /// Keep matching sung audio from the open project. Requires the same lyrics, timing and pitches.
+    #[arg(long, requires = "voice", conflicts_with = "brief")]
+    #[serde(default)]
+    pub reuse_vocals: bool,
     /// Save a new project. Omit for a plan without inference or file writes.
     #[arg(long)]
     #[serde(default)]

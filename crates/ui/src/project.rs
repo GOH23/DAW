@@ -19,13 +19,15 @@ enum Finished {
         Box<ChannelRack>,
         Option<PathBuf>,
         Option<studio_control::Genre>,
+        Option<Value>,
     ),
     Save(Box<Header>, PathBuf, bool),
     Output(Value, PathBuf),
 }
 enum NewProject {
     Beat(crate::rack::genre::Recipe, studio_control::Genre),
-    Song(crate::rack::song::Plan),
+    Song(Box<crate::rack::song::Plan>, bool),
+    Brief(studio_control::Song, String),
 }
 pub struct Files {
     writer: crate::songwriter::Writer,
@@ -42,6 +44,7 @@ pub struct Files {
     pub status: Value,
     job_status: Value,
     cancel: Option<export::Cancel>,
+    song_progress: Option<std::sync::mpsc::Receiver<(usize, usize)>>,
     next_auto: Instant,
     pub closing: bool,
     pub recorder: Option<Recorder>,
@@ -65,6 +68,7 @@ impl Default for Files {
             id: 0,
             job_status: Value::Null,
             cancel: None,
+            song_progress: None,
             status: json!({"state":"idle","id":0}),
             next_auto: Instant::now() + Duration::from_secs(30),
             closing: false,
@@ -149,12 +153,33 @@ impl Files {
         )
     }
     pub fn song(&mut self, s: &Sampler, req: studio_control::SongProject) -> Result<Value> {
-        self.generate(
-            s,
-            req.create,
-            req.open,
-            NewProject::Song(crate::rack::song::Plan::new(req.song)?),
-        )
+        let mut song = req.song;
+        ensure!(
+            !req.reuse_vocals
+                || (song.voice.is_some() && song.lyrics.is_some() && song.brief.is_none()),
+            "Для использования дублей нужны язык и совпадающая партитура"
+        );
+        let new = if let Some(brief) = song.brief.take() {
+            ensure!(
+                song.lyrics.is_none()
+                    && song.voice.is_some()
+                    && !brief.trim().is_empty()
+                    && brief.len() <= 8192,
+                "Для описания нужен язык вокала, без готового текста"
+            );
+            crate::rack::song::Plan::new(song.clone())?;
+            NewProject::Brief(song, brief)
+        } else {
+            ensure!(
+                !req.create || song.voice.is_none() || song.lyrics.is_some(),
+                "Передайте текст или описание песни"
+            );
+            NewProject::Song(
+                Box::new(crate::rack::song::Plan::new(song)?),
+                req.reuse_vocals,
+            )
+        };
+        self.generate(s, req.create, req.open, new)
     }
     fn generate(
         &mut self,
@@ -166,9 +191,19 @@ impl Files {
         ensure!(!open || create, "Для открытия укажите create");
         let (preview, genre, action) = match &project {
             NewProject::Beat(recipe, g) => (recipe.preview(), Some(*g), "Жанры"),
-            NewProject::Song(plan) => (plan.preview(), None, "Песня"),
+            NewProject::Song(plan, reuse) => {
+                let mut preview = plan.preview();
+                preview["reuse_vocals"] = json!(reuse);
+                (preview, None, "Песня")
+            }
+            NewProject::Brief(song, _) => (
+                json!({"name":song.style.name(),"style":song.style,"voice":song.voice,
+                "local_writer":true,"deferred_until_create":true}),
+                None,
+                "Песня · ИИ",
+            ),
         };
-        let report = preview.clone();
+        let mut report = preview.clone();
         if !create {
             return Ok(preview);
         }
@@ -189,6 +224,12 @@ impl Files {
                 backup = Some((previous, self.recovery_path()?));
             }
         }
+        let prior = if matches!(project, NewProject::Song(_, true)) {
+            s.voice_ready()?;
+            Some(s.rack.session())
+        } else {
+            None
+        };
         let rate = s.rate();
         let mut path = fresh("projects", "daw")?;
         path.set_file_name(format!(
@@ -196,21 +237,51 @@ impl Files {
             preview["name"].as_str().unwrap_or(action),
             name(&path)
         ));
+        let stop = export::Cancel::default();
+        let token = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
         let mut ticket = self.start(action, move || {
+            let progress = |current, total| {
+                ensure!(!token.cancelled(), "Создание песни отменено");
+                let _ = tx.send((current, total));
+                Ok(())
+            };
+            let from_brief = matches!(project, NewProject::Brief(..));
             let rack = match project {
                 NewProject::Beat(recipe, _) => recipe.build(rate)?,
-                NewProject::Song(plan) => plan.build(rate)?,
+                NewProject::Song(plan, _) => {
+                    let source = prior.map(Session::restore).transpose()?;
+                    plan.assemble(rate, source.as_ref(), progress)?
+                }
+                NewProject::Brief(mut song, brief) => {
+                    song.lyrics = Some(crate::rack::song::write(&song, &brief, || {
+                        token.cancelled()
+                    })?);
+                    let plan = crate::rack::song::Plan::new(song)?;
+                    report = plan.preview();
+                    plan.render(rate, progress)?
+                }
             };
+            ensure!(!token.cancelled(), "Создание песни отменено");
             if let Some((old, file)) = backup {
                 old.save(&file, true)?;
             }
             rack.session().save(&path, false)?;
             if open {
-                Ok(Finished::Open(Box::new(rack), Some(path), genre))
+                Ok(Finished::Open(
+                    Box::new(rack),
+                    Some(path),
+                    genre,
+                    from_brief.then_some(report),
+                ))
             } else {
                 Ok(Finished::Output(report, path))
             }
         })?;
+        if genre.is_none() {
+            self.cancel = Some(stop);
+            self.song_progress = Some(rx);
+        }
         self.opening = open;
         self.status = self.job_status.clone();
         ticket["plan"] = preview;
@@ -275,6 +346,7 @@ impl Files {
             Ok(Finished::Open(
                 Box::new(next),
                 if recovery { None } else { path },
+                None,
                 None,
             ))
         })?;
@@ -364,8 +436,12 @@ impl Files {
     }
     fn finish(&mut self, s: &mut Sampler, result: Finished) -> Result<()> {
         let path = match result {
-            Finished::Open(r, path, genre) => {
+            Finished::Open(r, path, genre, report) => {
                 s.mount(*r)?;
+                if let Some(report) = report {
+                    self.writer.remember(&report);
+                    self.job_status["report"] = report;
+                }
                 self.opened_genre = genre;
                 self.path = path;
                 self.clean = Some(s.rack.session().header);
@@ -406,6 +482,20 @@ impl Files {
         self.closing = false;
     }
     pub fn poll(&mut self, s: &mut Sampler) -> bool {
+        if let Some((completed, total)) = self
+            .song_progress
+            .as_ref()
+            .and_then(|rx| rx.try_iter().last())
+        {
+            self.job_status["progress"] =
+                json!({"rendered_phrases":completed,"total_phrases":total});
+            self.status = self.job_status.clone();
+            self.message = if total > 0 {
+                format!("Вокал · {completed} из {total}")
+            } else {
+                "Аранжировка".into()
+            };
+        }
         if let Some(rx) = &mut self.pending {
             let done = match rx.try_recv() {
                 Ok(v) => Some(v),
@@ -414,11 +504,17 @@ impl Files {
             };
             if let Some(done) = done {
                 self.pending = None;
+                let song = self.song_progress.take().is_some();
                 self.opening = false;
                 let cancelled = self.cancel.take().is_some_and(|c| c.cancelled());
                 if done.is_err() && cancelled {
                     self.job_status["state"] = json!("cancelled");
-                    self.message = "Экспорт отменён".into();
+                    self.message = if song {
+                        "Создание песни отменено"
+                    } else {
+                        "Экспорт отменён"
+                    }
+                    .into();
                 } else if let Err(e) = done.and_then(|out| self.finish(s, out)) {
                     self.job_status["state"] = json!("error");
                     self.job_status["error"] =
@@ -597,7 +693,14 @@ impl Files {
             // Keep REC stationary as an export completes under the pointer.
             if let Some(stop) = &self.cancel
                 && ui
-                    .add_enabled(!stop.cancelled(), egui::Button::new("Отменить экспорт"))
+                    .add_enabled(
+                        !stop.cancelled(),
+                        egui::Button::new(if self.song_progress.is_some() {
+                            "Отменить песню"
+                        } else {
+                            "Отменить экспорт"
+                        }),
+                    )
                     .clicked()
             {
                 stop.request();

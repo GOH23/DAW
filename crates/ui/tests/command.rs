@@ -345,13 +345,14 @@ fn full_song_preview_is_offline_and_cannot_overwrite_a_project() {
     assert_eq!(json["singer_installed"], false);
     assert_eq!(json["bpm"], 172);
     assert_eq!(json["lanes"].as_array().unwrap().len(), 9);
-    assert_eq!(json["score"].as_str().unwrap().lines().count(), 8);
+    assert_eq!(json["needs_lyrics"], true);
+    assert_eq!(json["score"], "");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     for args in [
         &["song", "lofi", "--harmony"][..],
         &["song", "lofi", "--voice", "ru", "--lyrics", "bad"],
         &["song", "lofi", "--bpm", "55"],
-        &["song", "synthwave", "--bars", "36"],
+        &["song", "synthwave", "--bars", "0"],
     ] {
         assert!(!run(args).status.success());
     }
@@ -363,4 +364,92 @@ fn full_song_preview_is_offline_and_cannot_overwrite_a_project() {
             .success()
     );
     assert_eq!(std::fs::read(path).unwrap(), b"existing");
+}
+
+#[test]
+fn original_lyrics_from_loopback_retry_a_repetitive_draft() {
+    use std::{io::Read, net::TcpListener};
+    let dir = tempfile::tempdir().unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let words = "[Свет energy=36]\nЯ вижу маяк\nТы видишь волну\nСквозь тихий туман\nЯ снова плыву\n[Ветер bars=3]\n[Парус energy=91]\nШумит океан\nНад морем заря\nДержи мою нить\nНе бойся огня\nМы рядом с тобой";
+    let peer = std::thread::spawn(move || {
+        for (i, lyric) in [["Эхо"; 12].join("\n"), words.to_owned()]
+            .iter()
+            .enumerate()
+        {
+            let (mut client, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(&client);
+            let mut n = 0;
+            for header in reader.by_ref().lines() {
+                let h = header.unwrap().to_lowercase();
+                if h.is_empty() {
+                    break;
+                }
+                if let Some(len) = h.strip_prefix("content-length: ") {
+                    n = len.parse().unwrap();
+                }
+            }
+            let mut data = vec![0; n];
+            reader.read_exact(&mut data).unwrap();
+            let body: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(body["model"], "mock");
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2 + i);
+            let reply = json!({"choices":[{"message":{"content":lyric},"finish_reason":"stop"}]})
+                .to_string();
+            write!(client,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",reply.len(),reply).unwrap();
+        }
+    });
+    let result = Command::new(EXE)
+        .env("DAW_HOME", dir.path())
+        .env("DAW_WRITER_PORT", port.to_string())
+        .env("DAW_WRITER_MODEL", "mock")
+        .args([
+            "song",
+            "synthwave",
+            "--voice",
+            "ru",
+            "--brief",
+            "Песня о море",
+            "--harmony",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["lyrics"], words);
+    assert_eq!(report["vocal_entries"].as_array().unwrap().len(), 9);
+    assert_eq!(report["sections"][1]["bars"], 3);
+    peer.join().unwrap();
+}
+
+#[test]
+fn english_contractions_and_utf8_sheet_from_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("models")).unwrap();
+    std::fs::write(
+        dir.path().join("models/cmudict.dict"),
+        "i'll AY1 L\ndon't D OW1 N T\n",
+    )
+    .unwrap();
+    let input = dir.path().join("verse.txt");
+    std::fs::write(&input, "[Test energy=99]\nI'll\ndon’t").unwrap();
+    let reply = Command::new(EXE)
+        .env("DAW_HOME", dir.path())
+        .args(["song", "lofi", "--voice", "en", "--lyrics-file"])
+        .arg(input)
+        .output()
+        .unwrap();
+    assert!(
+        reply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reply.stderr)
+    );
+    let report: Value = serde_json::from_slice(&reply.stdout).unwrap();
+    assert_eq!(report["sections"][0]["harmony"], false);
+    assert!(report["score"].as_str().unwrap().contains("don't=d-ow-n-t"));
 }

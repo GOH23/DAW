@@ -71,7 +71,7 @@ impl Studio {
         self.execute(Command::Dequeue(req)).await
     }
     #[tool(
-        description = "Preview a complete 32, 48 or 64 bar song including section map, lyrics and installed models. Use create=true for a new .daw with editable patterns and optional DiffSinger vocals. Poll daw_status.project by id. Use open=true only on explicit request."
+        description = "Compose an editable song of flexible length. Author original lyrics and sections, then preview and inspect the score. For local LLM generation with brief, inference runs only on create. Without voice the project is instrumental. Use create=true for a new .daw with editable patterns and optional DiffSinger vocals. Poll daw_status.project by id. Use open=true only on explicit request."
     )]
     async fn daw_song(&self, Parameters(req): Parameters<super::SongProject>) -> CallToolResult {
         self.execute(Command::Song(req)).await

@@ -18,6 +18,15 @@ pub struct Model {
     pub sha256: &'static str,
     pub source: &'static str,
 }
+/// Optional pronunciation data, not an audio generator.
+pub const CMUDICT: Model = Model {
+    id: "cmudict",
+    name: "CMU Pronouncing Dictionary",
+    family: "dictionary",
+    size: 3618488,
+    sha256: "81917843c7f44ce2b094ac63873c2c7a4cf802040792c455ba3ca406891c3d22",
+    source: "cmudict.dict",
+};
 pub const MODELS: &[Model] = &[
     Model {
         id: "flash-q4",
@@ -134,6 +143,11 @@ impl Model {
         matches!(self.family, "ace_music" | "ace_step")
     }
     fn urls(self) -> Vec<String> {
+        if self == CMUDICT {
+            return vec![
+                "https://raw.githubusercontent.com/cmusphinx/cmudict/74790861f652b15e4ac49015a90074ad62a27690/cmudict.dict".into(),
+            ];
+        }
         if self.native_rust() {
             let root =
                 "https://storage.googleapis.com/magentadata/js/checkpoints/music_rnn/basic_rnn";
@@ -195,7 +209,7 @@ impl Model {
                 .timeout(Duration::from_secs(240))
                 .build()?;
             for url in self.urls() {
-                if self.native_rust() {
+                if self.native_rust() || self == CMUDICT {
                     let mut r = client.get(url).send()?.error_for_status()?;
                     stream.copy(&mut r, &mut temp)?;
                     continue;

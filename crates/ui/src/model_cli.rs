@@ -73,6 +73,8 @@ pub fn execute(action: Action) -> Result<()> {
                 "file": m.path(&home), "sha256": m.sha256, "license": m.license()
             })).collect::<Vec<_>>();
             json!({"runtime":native_audio::library_path()?.is_file(),"models":models,
+                "dictionary":{"id":"cmudict","installed":native_audio::CMUDICT.installed(&home),
+                "bundled":std::env::current_exe()?.with_file_name("cmudict.dict").is_file()},
                 "singer":{"id":"chiaki","version":"1.8.1","available":singer::available(&home),
                 "runtime":singer::runtime()?.is_file(),"source":"https://chiaki.ch/en/character/chiaki"}})
         }
@@ -88,7 +90,11 @@ pub fn execute(action: Action) -> Result<()> {
             json!({"directory":singer::verify(&home)?,"runtime":singer::runtime()?.is_file()})
         }
         Action::Install { id, file } => {
-            let m = find(&id)?;
+            let m = if id == "cmudict" {
+                native_audio::CMUDICT
+            } else {
+                find(&id)?
+            };
             let mut last = 0;
             let file = m.install(&home, file.as_deref(), &mut |n| {
                 let pct = n * 100 / m.size;
@@ -99,6 +105,9 @@ pub fn execute(action: Action) -> Result<()> {
                 Ok(())
             })?;
             json!({"file":file,"sha256":m.sha256})
+        }
+        Action::Verify { id } if id == "cmudict" => {
+            json!({"file":native_audio::CMUDICT.verify(&home,&mut |_|Ok(()))?})
         }
         Action::Verify { id } => json!({"file":find(&id)?.verify(&home,&mut |_|Ok(()))?}),
         Action::Audio {

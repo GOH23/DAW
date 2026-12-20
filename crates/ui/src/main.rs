@@ -110,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
     let opts = Options::parse();
     match opts.mode {
         Some(CliMode::Genre(req)) => req.run()?,
-        Some(CliMode::Song(req)) => req.run()?,
+        Some(CliMode::Song(req)) => tokio::task::spawn_blocking(move || req.run()).await??,
         Some(CliMode::Vocal(req)) => req.run()?,
         Some(CliMode::Follow(req)) => req.run()?,
         Some(CliMode::Sync { request, bpm }) => vocal::offline(request, bpm)?,
